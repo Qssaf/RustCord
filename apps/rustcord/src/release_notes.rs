@@ -32,28 +32,26 @@ pub struct ReleaseNotes {
 }
 
 pub const NOTES: ReleaseNotes = ReleaseNotes {
-    version: "0.4.59",
-    date: (2026, 12, 25),
+    version: "0.4.61",
+    date: (2026, 12, 27),
     sections: &[
         Section {
-            kind: Kind::Improved,
+            kind: Kind::New,
             changes: &[
-                ("Much less work for your PC.", "Reading a chat takes about a quarter of the processor time it took, and a 1080p stream about an eighth."),
-                ("Less memory.", "About 45 MB less with a chat open, and 80 MB less while you watch a stream."),
-                ("Quicker.", "Messages in the open channel show at once, and RustCord starts with half the work."),
-                ("Direct3D on Windows.", "Lighter than OpenGL, which still takes over by itself where Direct3D can't start."),
+                ("Your ideas, built.", "Nearly everything asked for in the community server's event is in, and much more than fits here."),
+                ("A look of your own.", "Colours that move, your own background picture, fonts and app icons: Settings → Appearance."),
+                ("A command palette.", "Ctrl + Shift + K finds any setting, plugin, theme or action by its name."),
+                ("19 more plugins.", "Among them VolumeBooster, VoiceEffects, MessageFilter, ImageZoom and VcNarrator."),
+                ("More for pictures.", "Edit one before you send it, copy the text in it, or browse everything a chat has shared."),
             ],
         },
         Section {
-            kind: Kind::New,
-            changes: &[("App icons.", "Five to pick from in Settings → Appearance: for the taskbar or Dock, the tray and RustCord's shortcuts.")],
+            kind: Kind::Improved,
+            changes: &[("Search, like on Discord.", "Each server and DM remembers its own search, and Enter searches right away.")],
         },
         Section {
             kind: Kind::Fixed,
-            changes: &[
-                ("Pictures from Win + V.", "A picture you pick from Windows' clipboard history goes into the message box."),
-                ("Your own profile card.", "Your profile effect and frame show when you click your name at the bottom left."),
-            ],
+            changes: &[("Sound that went missing.", "Calls and videos find your speakers again after you unplug or switch them.")],
         },
     ],
 };

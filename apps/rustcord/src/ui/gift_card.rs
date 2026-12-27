@@ -254,6 +254,15 @@ impl RustCord {
         if let Some(wait) = wake {
             ctx.request_repaint_after(wait);
         }
+        if self.rencord.enabled(rencord::plugins::auto_claim_gifts::ID).is_some() {
+            let next = self.gifts.next_to_claim(&self.gift_viewer(), chrono::Utc::now().timestamp(), |channel, id| self.store.message(channel, id));
+            if let Some((code, channel)) = next {
+                self.gifts.tried.insert(code.clone());
+                self.gifts.claiming.insert(code.clone(), false);
+                log::info!("gift: AutoClaimGifts is claiming one");
+                self.backend.send(Command::ClaimGift { code, channel: Some(channel), captcha: None });
+            }
+        }
     }
 
     pub fn gift_looked_up(&mut self, code: &str, answer: gifts::Answer) {
@@ -401,7 +410,7 @@ impl RustCord {
         }
     }
 
-    /// Claim the window's gift: only its button gets here.
+    /// Claim the window's gift (its button).
     fn claim_gift(&mut self, captcha: Option<discord::model::CaptchaAnswer>) {
         let Some(w) = &self.gifts.window else { return };
         let (code, channel) = (w.code.clone(), w.channel);
@@ -432,7 +441,7 @@ impl RustCord {
             self.captcha = Some(crate::app::CaptchaPrompt {
                 msg: Default::default(),
                 friend: None,
-                friend_stranger: false,
+                friend_request: Default::default(),
                 friend_name: None,
                 server: None,
                 profile_save: false,
@@ -447,12 +456,22 @@ impl RustCord {
         }
         let answer = if challenge.is_some() { Err(crate::i18n::tr("Discord didn't accept the captcha. Try again.").to_string()) } else { answer };
         let classic = self.store.me.as_ref().and_then(|u| u.premium_type) == Some(1);
+        let window = self.gifts.window.as_ref().is_some_and(|w| w.code == code);
+        let by_plugin = !window && self.gifts.tried.contains(code);
         match self.gifts.claimed(code, answer, classic) {
-            Ok(()) => log::info!("gift: claimed"),
+            Ok(()) => {
+                log::info!("gift: claimed");
+                if let Some(g) = self.gifts.gift(code).filter(|_| by_plugin) {
+                    let said = crate::i18n::trf("You got {gift}!", &[("gift", &g.name)]);
+                    self.toast_success(said);
+                }
+            }
             Err(e) => {
                 log::warn!("gift: not claimed: {e}");
                 // The window was closed meanwhile: say it anyway.
-                if self.gifts.window.as_ref().is_none_or(|w| w.code != code) {
+                if by_plugin {
+                    self.toast(crate::i18n::trf("AutoClaimGifts couldn't claim a gift: {why}", &[("why", &e)]), true);
+                } else if !window {
                     self.toast(e, true);
                 }
             }

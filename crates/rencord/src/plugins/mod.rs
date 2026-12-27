@@ -3,6 +3,7 @@
 
 mod always_trust;
 mod anonymise_file_names;
+pub mod auto_claim_gifts;
 pub mod chat_exporter;
 pub mod better_folders;
 pub mod better_gif_picker;
@@ -18,9 +19,13 @@ pub mod fix_images_quality;
 pub mod gif_cache;
 mod game_activity_toggle;
 mod member_count;
-mod message_logger;
+mod image_zoom;
+pub mod message_filter;
+pub mod message_logger;
 pub mod message_select;
 pub mod mic_soundboard;
+pub mod voice_effects;
+pub mod new_guild_settings;
 mod no_blocked_messages;
 pub mod no_pending_count;
 mod no_reply_mention;
@@ -40,6 +45,7 @@ pub mod super_reaction_tweaks;
 mod text_replace;
 pub mod translate;
 pub mod ui_plugins;
+pub mod user_history;
 mod unindent;
 pub mod usrbg;
 pub mod view_profile_picture;
@@ -120,12 +126,15 @@ pub mod auto_dnd_while_playing;
 pub mod music_rich_presence;
 pub mod one_ping_per_dm;
 pub mod streamer_mode_on_stream;
+pub mod more_vencord;
 
 use crate::Plugin;
 
 pub fn builtin() -> Vec<Box<dyn Plugin>> {
     vec![
-        Box::new(MessageLogger),
+        Box::new(image_zoom::ImageZoom),
+        Box::new(MessageLogger::default()),
+        Box::new(message_filter::MessageFilter::default()),
         Box::new(ClearUrls),
         Box::new(MessageSelect),
         Box::new(SilentTyping),
@@ -165,6 +174,7 @@ pub fn builtin() -> Vec<Box<dyn Plugin>> {
         Box::new(SpotifyControls),
         Box::new(CompressToFit),
         Box::new(MicSoundboard),
+        Box::new(voice_effects::VoiceEffects),
         Box::new(VoiceMessages),
         Box::new(OpenInApp),
         Box::new(StaffTag),
@@ -210,9 +220,24 @@ pub fn builtin() -> Vec<Box<dyn Plugin>> {
         Box::new(music_rich_presence::MusicRichPresence),
         Box::new(one_ping_per_dm::OnePingPerDM),
         Box::new(streamer_mode_on_stream::StreamerModeOnStream),
+        Box::new(more_vencord::IrcColors),
+        Box::new(more_vencord::RoleColorEverywhere),
+        Box::new(more_vencord::MessageClickActions),
+        Box::new(more_vencord::QuickReply),
+        Box::new(more_vencord::RevealAllSpoilers),
+        Box::new(more_vencord::GifPaste),
+        Box::new(more_vencord::FavoriteEmojiFirst),
+        Box::new(more_vencord::BlurNsfw),
+        Box::new(more_vencord::UserVoiceShow),
+        Box::new(more_vencord::VcNarrator),
+        Box::new(more_vencord::CustomIdle),
+        Box::new(more_vencord::SortFriendRequests),
         Box::new(custom_rpc::CustomRpc),
+        Box::new(user_history::UserHistory::default()),
+        Box::new(new_guild_settings::NewGuildSettings::default()),
         Box::new(DoNotTrack),
         Box::new(BetterSessions),
+        Box::new(auto_claim_gifts::AutoClaimGifts),
     ]
 }
 
@@ -223,7 +248,7 @@ mod port_tests {
     #[test]
     fn new_ports_are_registered_once_and_off_by_default() {
         let entries = builtin();
-        for id in ["CopyUserURLs", "CopyEmojiMarkdown", "VoiceDownload", "AlwaysExpandRoles", "ForceOwnerCrown", "BetterRoleDot", "PlainFolderIcon", "NoServerEmojis", "QuickMention", "NoTypingAnimation", "BetterSessions", "CustomRPC", "MusicRichPresence", "USRBG", "FakeMessage"] {
+        for id in ["CopyUserURLs", "CopyEmojiMarkdown", "VoiceDownload", "AlwaysExpandRoles", "ForceOwnerCrown", "BetterRoleDot", "PlainFolderIcon", "NoServerEmojis", "QuickMention", "NoTypingAnimation", "BetterSessions", "CustomRPC", "MusicRichPresence", "USRBG", "FakeMessage", "IrcColors", "RoleColorEverywhere", "MessageClickActions", "QuickReply", "RevealAllSpoilers", "GifPaste", "FavoriteEmojiFirst", "BlurNSFW", "UserVoiceShow", "VcNarrator", "CustomIdle", "SortFriendRequests"] {
             let mut matches = entries.iter().map(|p| p.meta()).filter(|meta| meta.id == id);
             let meta = matches.next().expect("registered");
             assert!(matches.next().is_none());

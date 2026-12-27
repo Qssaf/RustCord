@@ -22,7 +22,7 @@ impl RustCord {
 
     /// Someone's avatars: their own, and the one they have in `guild`.
     pub(super) fn avatar_pictures(&self, user: &User, guild: Option<Id>) -> Vec<Picture> {
-        let mut found = vec![("View Avatar", user.avatar_animated(4096))];
+        let mut found = vec![("View Avatar", user.real_avatar_animated(4096))];
         if let Some(there) = self.look_in(guild, user.id).and_then(|l| l.avatar.as_deref()) {
             found.push(("View Server Avatar", user.guild_avatar_animated(guild, Some(there), 4096)));
         }

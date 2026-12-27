@@ -13,14 +13,18 @@
 //! them at once; channels full of made-up codes would make that a lot.)
 //! Whatever Discord answered is kept for the session.
 //!
-//! Nothing here claims a gift: only the button in the window does. Codes are
+//! Lookups stop for a while once 30 codes in an hour turned out not to exist,
+//! so a wall of made-up links can't make the account look like it's guessing.
+//!
+//! Nothing here claims a gift: the button in the window does, or the
+//! AutoClaimGifts plugin once you have turned it on. Codes are
 //! as good as money, so none is ever written to the log. The card and the
 //! window are drawn by `ui::gift_card`.
 
 use discord::model::{Id, Message, User};
 use serde_json::Value;
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -597,6 +601,9 @@ pub fn refusal(status: u16, code: Option<u64>, message: Option<&str>, classic: b
 const APART: Duration = Duration::from_secs(1);
 /// How long to hold lookups when Discord says "slow down" but not for how long.
 const HOLD: Duration = Duration::from_secs(30);
+/// So many codes that don't exist within an hour stop the lookups.
+const MOST_MISSING: usize = 30;
+const HOUR: Duration = Duration::from_secs(3600);
 /// Messages read at most before the reading is started over.
 const MOST_PARSED: usize = 4096;
 
@@ -628,6 +635,12 @@ pub struct Gifts {
     /// Asked, not answered yet.
     asked: Option<String>,
     not_before: Option<Instant>,
+    /// When codes turned out not to exist, oldest first.
+    missing: VecDeque<Instant>,
+    /// The open chats' gifts: code, channel and message.
+    here: Vec<(String, Id, Id)>,
+    /// Codes AutoClaimGifts has had a go at.
+    pub tried: HashSet<String>,
     parsed: RefCell<HashMap<Id, Parsed>>,
     watching: (Option<Id>, Option<Id>),
     /// Something arrived that may have changed the channels' messages.
@@ -709,10 +722,12 @@ impl Gifts {
         }
         self.dirty = false;
         self.watching = channels;
+        self.here.clear();
         let mut wanted: VecDeque<(String, bool)> = VecDeque::new();
         for m in messages {
             let Some(codes) = self.of(m) else { continue };
             for code in codes.iter() {
+                self.here.push((code.clone(), m.channel_id, m.id));
                 let known = self.known.contains_key(code) || self.asked.as_ref() == Some(code);
                 if !known && !wanted.iter().any(|(c, _)| c == code) {
                     wanted.push_back((code.clone(), m.kind == CUSTOM_GIFT || me == Some(m.author.id)));
@@ -738,6 +753,14 @@ impl Gifts {
         if let Some(wait) = self.not_before.and_then(|t| t.checked_duration_since(now)).filter(|w| !w.is_zero()) {
             return (None, Some(wait));
         }
+        while self.missing.front().is_some_and(|t| now.duration_since(*t) >= HOUR) {
+            self.missing.pop_front();
+        }
+        // (One you typed or clicked yourself is still looked up.)
+        let yours = self.queue.front().map(|(code, _)| code) == self.checked.as_ref();
+        if let Some(oldest) = self.missing.front().filter(|_| self.missing.len() >= MOST_MISSING && !yours) {
+            return (None, Some(HOUR.saturating_sub(now.duration_since(*oldest))));
+        }
         let next = self.queue.pop_front();
         self.asked = next.as_ref().map(|(code, _)| code.clone());
         self.not_before = Some(now + APART);
@@ -758,7 +781,10 @@ impl Gifts {
                 self.queue.push_front((code.to_string(), self.checked.as_deref() == Some(code)));
                 return;
             }
-            Ok((400..=499, _)) => State::Gone,
+            Ok((400..=499, _)) => {
+                self.missing.push_back(now);
+                State::Gone
+            }
             Ok(_) | Err(_) => State::Unanswered,
         };
         // (Nothing to hide a claim behind: one made meanwhile stays.)
@@ -768,6 +794,24 @@ impl Gifts {
             }
         }
         self.known.insert(code.to_string(), state);
+    }
+
+    /// The next gift for AutoClaimGifts, with its channel: one of the open
+    /// chats' whose button would let you claim it and that isn't from you,
+    /// each tried once and one at a time. `message`: a loaded message.
+    pub fn next_to_claim<'a>(&self, me: &Viewer, now: i64, message: impl Fn(Id, Id) -> Option<&'a Message>) -> Option<(String, Id)> {
+        if !self.claiming.is_empty() {
+            return None;
+        }
+        let mine = |id: Option<Id>| id.is_some() && id == me.id;
+        self.here
+            .iter()
+            .find(|(code, channel, msg)| {
+                let Some(gift) = self.gift(code).filter(|g| !self.tried.contains(code) && !g.redeemed && !mine(g.giver.as_ref().map(|u| u.id))) else { return false };
+                let claimable = |m: &Message| !mine(Some(m.author.id)) && card(self.state(code), m, me, None, now).is_some_and(|c| c.press == Press::Open);
+                !gift.claimed() && message(*channel, *msg).is_some_and(claimable)
+            })
+            .map(|(code, channel, _)| (code.clone(), *channel))
     }
 
     /// "Try Again" on a gift Discord gave no answer for.
@@ -1098,6 +1142,63 @@ mod tests {
         assert_eq!(gifts.due(t0 + Duration::from_secs(60)), (None, None));
         gifts.retry("a");
         assert_eq!(gifts.due(t0 + Duration::from_secs(60)).0, Some(("a".to_string(), false)));
+    }
+
+    #[test]
+    fn many_codes_that_do_not_exist_stop_the_lookups_for_an_hour() {
+        let mut gifts = Gifts::new();
+        let list: Vec<Message> = (0..=MOST_MISSING as u64).map(|i| Message { id: Id(i + 1), ..message(0, GIVER, &format!("https://discord.gift/no{i}")) }).collect();
+        gifts.watch((Some(Id(5)), None), Some(ME), list.iter());
+        let t0 = Instant::now();
+        for i in 0..MOST_MISSING as u32 {
+            let now = t0 + APART * i;
+            let (code, _) = gifts.due(now).0.expect("a lookup");
+            gifts.looked_up(&code, Ok((404, json!({ "code": 10038 }))), now);
+        }
+        let later = t0 + Duration::from_secs(600);
+        assert_eq!(gifts.due(later), (None, Some(HOUR - Duration::from_secs(600))));
+        // One you typed yourself is still looked up; it doesn't let the others go on.
+        gifts.check_code("typed");
+        gifts.watch((Some(Id(5)), None), Some(ME), list.iter());
+        assert_eq!(gifts.due(later).0, Some(("typed".into(), true)));
+        gifts.looked_up("typed", Ok((404, json!({}))), later);
+        assert_eq!(gifts.due(later + APART).0, None);
+        // An hour after the first of them, there's room again.
+        assert_eq!(gifts.due(t0 + HOUR).0, None, "31 of them: one has to go first");
+        assert_eq!(gifts.due(t0 + HOUR + APART).0, Some(("no0".into(), false)));
+    }
+
+    #[test]
+    fn auto_claim_takes_others_gifts_once_and_one_at_a_time() {
+        let list = [
+            Message { id: Id(1), ..message(0, GIVER, "https://discord.gift/taken") },
+            Message { id: Id(2), ..message(0, ME, "https://discord.gift/mine") },
+            Message { id: Id(3), ..message(0, GIVER, "https://discord.gift/first") },
+            Message { id: Id(4), ..message(0, GIVER, "https://discord.gift/second https://discord.gift/unknown") },
+        ];
+        let mut gifts = Gifts::new();
+        let now = Instant::now();
+        gifts.watch((Some(Id(0)), None), Some(ME), list.iter());
+        let next = |gifts: &Gifts| gifts.next_to_claim(&me(), 1_000_000, |_, id| list.iter().find(|m| m.id == id)).map(|(code, _)| code);
+        assert_eq!(next(&gifts), None, "nothing is known of them yet");
+        gifts.looked_up("taken", Ok((200, nitro(json!({ "code": "taken", "uses": 1 })))), now);
+        gifts.looked_up("mine", Ok((200, nitro(json!({ "code": "mine", "user": { "id": ME.to_string(), "username": "clippy" } })))), now);
+        for code in ["first", "second"] {
+            gifts.looked_up(code, Ok((200, nitro(json!({ "code": code })))), now);
+        }
+        assert_eq!(next(&gifts).as_deref(), Some("first"));
+        gifts.tried.insert("first".into());
+        gifts.claiming.insert("first".into(), false);
+        assert_eq!(next(&gifts), None, "one at a time");
+        // Refused: it isn't tried again.
+        assert!(gifts.claimed("first", Err("timed out".into()), false).is_err());
+        assert_eq!(next(&gifts).as_deref(), Some("second"));
+        gifts.tried.insert("second".into());
+        assert_eq!(next(&gifts), None);
+        // Your own never is, nor one in a chat you've left.
+        gifts.tried.clear();
+        gifts.watch((Some(Id(7)), None), Some(ME), std::iter::empty());
+        assert_eq!(next(&gifts), None);
     }
 
     #[test]

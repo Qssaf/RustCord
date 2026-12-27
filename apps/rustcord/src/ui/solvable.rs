@@ -48,7 +48,7 @@ impl RustCord {
                 call.solved = true;
                 // (Without the query: an app's own secrets can be in it.)
                 log::info!("captcha: Discord wants one for {}", call.path.split('?').next().unwrap_or_default());
-                self.captcha = Some(CaptchaPrompt { msg: Default::default(), friend: None, friend_stranger: false, friend_name: None, server: None, profile_save: false, gift: None, api: Some(Box::new(call.clone())), challenge, view: None, rect: None, error: None });
+                self.captcha = Some(CaptchaPrompt { msg: Default::default(), friend: None, friend_request: Default::default(), friend_name: None, server: None, profile_save: false, gift: None, api: Some(Box::new(call.clone())), challenge, view: None, rect: None, error: None });
             }
             return None;
         }

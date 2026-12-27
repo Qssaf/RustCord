@@ -186,6 +186,7 @@ enum Pick {
     AddNote,
     FakeMessage,
     FriendNickname,
+    Look,
     Volume(f32, bool),
     StreamVolume(f32, bool),
     LocalMute,
@@ -359,7 +360,7 @@ pub(super) fn text_box(ui: &mut Ui, t: &Theme, id: egui::Id, text: &mut String, 
 }
 
 /// A row of pill choices (timeout lengths, prune days); returns the one clicked.
-fn pills<T: Copy + PartialEq>(ui: &mut Ui, t: &Theme, choices: &[(T, &str)], selected: T) -> Option<T> {
+pub(super) fn pills<T: Copy + PartialEq>(ui: &mut Ui, t: &Theme, choices: &[(T, &str)], selected: T) -> Option<T> {
     let mut picked = None;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
@@ -714,14 +715,6 @@ impl RustCord {
         self.moderation.pending.push((tag, op));
     }
 
-    /// A request saying where it was clicked (`X-Context-Properties`), if web says.
-    fn mod_send_from(&mut self, op: Op, method: Method, path: String, body: Option<Value>, location: Option<&str>) {
-        self.moderation.seq += 1;
-        let tag = format!("mod:{}", self.moderation.seq);
-        self.api_with(&tag, method, path, body, location.map(discord::http::context_header));
-        self.moderation.pending.push((tag, op));
-    }
-
     /// [`Self::mod_send`] for a change that is never sent twice.
     fn mod_send_once(&mut self, op: Op, method: Method, path: String, body: Option<Value>) {
         self.moderation.seq += 1;
@@ -758,8 +751,16 @@ impl RustCord {
         for (tag, op) in std::mem::take(&mut self.moderation.pending) {
             match self.api_take(&tag) {
                 None => self.moderation.pending.push((tag, op)),
-                Some(Ok(v)) => self.mod_done(op, v),
-                Some(Err(e)) => self.mod_failed(op, e),
+                Some(answer) => {
+                    // (It may have waited its turn: what Discord does about it comes after this.)
+                    if matches!(op, Op::Block { .. }) {
+                        self.did_risky(super::lock_window::Risky::Block);
+                    }
+                    match answer {
+                        Ok(v) => self.mod_done(op, v),
+                        Err(e) => self.mod_failed(op, e),
+                    }
+                }
             }
         }
     }
@@ -1083,7 +1084,7 @@ impl RustCord {
         let in_my_call = their_voice.is_some() && their_voice == my_call;
         let flags = their_voice.map(|ch| self.store.voice_flags_in(ch, uid)).unwrap_or_default();
         let volume = self.voice_ui.user_volume(uid);
-        let volume_max = self.volume_booster_max();
+        let volume_max = f32::from(voice::volume_limit());
         let stream_volume = self.watched_stream_volume(uid);
         let local_mute = self.voice_ui.locally_muted(uid);
         let soundboard_mute = self.voice_ui.soundboard_muted(uid);
@@ -1135,6 +1136,7 @@ impl RustCord {
                             rows.item(ui, None, label, false, Pick::FriendNickname);
                         }
                     }
+                    rows.item(ui, None, super::person_look::LABEL, false, Pick::Look);
                     if in_my_call {
                         rows.group();
                         if is_me {
@@ -1335,15 +1337,15 @@ impl RustCord {
 
     /// Block `user`, or unblock them, from a context menu.
     /// `location`: what web calls the place it was clicked, when it says.
-    pub(crate) fn set_blocked_from(&mut self, user: Id, on: bool, location: Option<&str>) {
+    pub(crate) fn set_blocked_from(&mut self, user: Id, on: bool, location: Option<&'static str>) {
         self.social_own(user);
-        let path = format!("/users/@me/relationships/{user}");
+        self.did_risky(super::lock_window::Risky::Block);
         let name = self.store.users.get(&user).map(|u| crate::streamer::name(u).into_owned()).unwrap_or_default();
-        if on {
-            self.mod_send_from(Op::Block { on, name }, Method::PUT, path, Some(json!({ "type": 2 })), location);
-        } else {
-            self.mod_send_from(Op::Block { on, name }, Method::DELETE, path, None, location);
-        }
+        self.moderation.seq += 1;
+        let tag = format!("mod:{}", self.moderation.seq);
+        self.api_pending.insert(tag.clone());
+        self.backend.send(crate::backend::Command::Block { tag: tag.clone(), user, on, location });
+        self.moderation.pending.push((tag, Op::Block { on, name }));
     }
 
     /// The menus' "Mention", and Shift with a click on a name: into the
@@ -1371,6 +1373,7 @@ impl RustCord {
                 None => self.toast(tr("Open a channel first."), true),
             },
             Pick::FriendNickname => self.open_friend_nickname(uid),
+            Pick::Look => self.open_person_look(user),
             Pick::Volume(v, done) => self.set_user_volume(uid, v, done),
             Pick::StreamVolume(v, done) => self.set_watch_volume(uid, v / 100.0, done),
             Pick::LocalMute => self.toggle_local_mute(uid),

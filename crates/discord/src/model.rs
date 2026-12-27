@@ -944,14 +944,25 @@ impl User {
         })
     }
 
+    /// What they go by: the name you gave them here ([`crate::looks`]), else theirs.
     pub fn display_name(&self) -> &str {
+        crate::looks::name(self.id).unwrap_or_else(|| self.real_name())
+    }
+
+    /// Their display name on Discord, whatever they are called here.
+    pub fn real_name(&self) -> &str {
         self.global_name
             .as_deref()
             .filter(|s| !s.is_empty())
             .unwrap_or(&self.username)
     }
 
+    /// Their picture: the one you gave them here ([`crate::looks`]), else theirs.
     pub fn avatar_url(&self, size: u32) -> Option<String> {
+        crate::looks::picture(self.id).map(String::from).or_else(|| self.real_avatar_url(size))
+    }
+
+    fn real_avatar_url(&self, size: u32) -> Option<String> {
         self.avatar.as_ref().map(|hash| {
             format!(
                 "https://cdn.discordapp.com/avatars/{}/{}.png?size={}",
@@ -962,7 +973,12 @@ impl User {
 
     /// The user's avatar, or Discord's default avatar for them.
     pub fn avatar_or_default(&self, size: u32) -> String {
-        self.avatar_url(size).unwrap_or_else(|| {
+        crate::looks::picture(self.id).map_or_else(|| self.real_avatar(size), String::from)
+    }
+
+    /// [`Self::avatar_or_default`] as Discord has it, whatever picture they have here.
+    pub fn real_avatar(&self, size: u32) -> String {
+        self.real_avatar_url(size).unwrap_or_else(|| {
             let legacy = self
                 .discriminator
                 .as_deref()
@@ -1124,9 +1140,14 @@ pub fn emoji_url(id: Id, animated: bool, size: u32) -> String {
 impl User {
     /// Animated avatar (`a_` hash) as a GIF, else the normal one.
     pub fn avatar_animated(&self, size: u32) -> String {
+        crate::looks::picture(self.id).map_or_else(|| self.real_avatar_animated(size), String::from)
+    }
+
+    /// [`Self::avatar_animated`] as Discord has it: what a link to it leads to.
+    pub fn real_avatar_animated(&self, size: u32) -> String {
         match self.avatar.as_deref() {
             Some(h) if h.starts_with("a_") => format!("https://cdn.discordapp.com/avatars/{}/{h}.gif?size={size}", self.id),
-            _ => self.avatar_or_default(size),
+            _ => self.real_avatar(size),
         }
     }
 
@@ -1137,6 +1158,14 @@ impl User {
             return format!("https://cdn.discordapp.com/guilds/{g}/users/{}/avatars/{h}.{ext}?size={size}", self.id);
         }
         self.avatar_animated(size)
+    }
+
+    /// [`Self::guild_avatar_animated`] as Discord has it, whatever picture they have here.
+    pub fn real_guild_avatar_animated(&self, guild: Option<Id>, member_avatar: Option<&str>, size: u32) -> String {
+        match guild.zip(member_avatar.filter(|s| !s.is_empty())) {
+            Some(_) => self.guild_avatar_animated(guild, member_avatar, size),
+            None => self.real_avatar_animated(size),
+        }
     }
 }
 

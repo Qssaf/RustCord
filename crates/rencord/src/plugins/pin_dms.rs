@@ -17,7 +17,7 @@ impl Plugin for PinDMs {
         PluginMeta {
             id: ID,
             name: ID,
-            description: "Right-click DMs and group DMs to pin them in categories above Direct Messages. Right-click a category to edit or reorder it.",
+            description: "Right-click DMs and group DMs to pin them in categories above Direct Messages. Drag them between categories, and drag or right-click a category to reorder it.",
             authors: &["RustCord", "Vendicated", "Aria"],
             vencord_equivalent: Some(ID),
             default_enabled: false,
@@ -29,7 +29,7 @@ impl Plugin for PinDMs {
         vec![
             SettingDef::select(
                 "pinOrder", "Pin order", "How to order DMs inside each category.", "LastMessage",
-                &[("LastMessage", "Most recent message"), ("Custom", "Custom (right-click DMs to reorder)")],
+                &[("LastMessage", "Most recent message"), ("Custom", "Custom (drag or right-click DMs to reorder)")],
             ),
             SettingDef::bool("canCollapseDmSection", "Allow collapsing Direct Messages", "Click Direct Messages to hide or show uncategorised DMs.", false),
         ]
@@ -55,7 +55,7 @@ pub struct Pins {
     other: BTreeMap<String, Value>,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum DmRow {
     Category(usize),
     Direct,
@@ -119,6 +119,39 @@ impl Pins {
         if let Some(i) = target {
             self.categories[i].channels.push(channel);
         }
+    }
+
+    pub fn category_of(&self, channel: Id) -> Option<usize> {
+        self.categories.iter().position(|c| c.channels.contains(&channel))
+    }
+
+    /// Drop the row `source` on `target` (`after`: on its lower half), and
+    /// say whether that moved anything. A category goes above the one it's
+    /// dropped on; a DM into that category, or beside the DM it's dropped on.
+    pub fn drop_row(&mut self, source: DmRow, target: DmRow, after: bool) -> bool {
+        let count = self.categories.len();
+        match (source, target) {
+            (DmRow::Category(from), DmRow::Category(_) | DmRow::Direct) if from < count => {
+                let before = if let DmRow::Category(i) = target { i.min(count) } else { count };
+                let to = before - usize::from(from < before);
+                if from == to {
+                    return false;
+                }
+                let category = self.categories.remove(from);
+                self.categories.insert(to, category);
+            }
+            (DmRow::Channel(id), DmRow::Category(i)) if i < count => self.pin(id, Some(i)),
+            (DmRow::Channel(id), DmRow::Direct) => self.pin(id, None),
+            (DmRow::Channel(id), DmRow::Channel(other)) if id != other => {
+                let Some(i) = self.category_of(other) else { return false };
+                self.pin(id, None);
+                let channels = &mut self.categories[i].channels;
+                let at = channels.iter().position(|&c| c == other).map_or(channels.len(), |at| at + usize::from(after));
+                channels.insert(at, id);
+            }
+            _ => return false,
+        }
+        true
     }
 
     /// `dms` is the store's newest-first list. Stale pins never resurrect closed DMs or requests.
@@ -233,6 +266,30 @@ mod tests {
         // One that can't be read is said, not replaced.
         s.set("groups:3", SettingValue::Text("{".into()));
         assert!(Pins::load(&s, Id(3)).is_err());
+    }
+
+    #[test]
+    fn rows_dragged_across_categories_and_within_one() {
+        let mut pins = Pins::load(&settings(), Id(1)).unwrap();
+        let of = |pins: &Pins, i: usize| pins.categories[i].channels.clone();
+        assert!(pins.drop_row(Channel(Id(3)), Channel(Id(2)), true));
+        assert_eq!(of(&pins, 0), [Id(9), Id(2), Id(3)]);
+        assert!(pins.drop_row(Channel(Id(3)), Channel(Id(9)), false));
+        assert_eq!(of(&pins, 0), [Id(3), Id(9), Id(2)]);
+        assert!(pins.drop_row(Channel(Id(9)), Category(1), false));
+        assert!(pins.drop_row(Channel(Id(4)), Channel(Id(9)), true), "one from Direct Messages");
+        assert_eq!((of(&pins, 0), of(&pins, 1)), (vec![Id(3), Id(2)], vec![Id(9), Id(4)]));
+        assert!(pins.drop_row(Category(0), Direct, false));
+        assert_eq!(pins.categories[1].name, "Team");
+        assert!(pins.categories[0].collapsed, "what a category is goes with it");
+        assert!(pins.drop_row(Channel(Id(9)), Direct, false));
+        assert_eq!(of(&pins, 0), [Id(4)]);
+        // Nothing to do, or nowhere to go.
+        assert!(!pins.drop_row(Category(0), Category(1), false));
+        assert!(!pins.drop_row(Category(8), Category(0), false));
+        assert!(!pins.drop_row(Channel(Id(2)), Channel(Id(2)), true));
+        assert!(!pins.drop_row(Channel(Id(2)), Channel(Id(77)), true));
+        assert_eq!(of(&pins, 1), [Id(3), Id(2)]);
     }
 
     #[test]

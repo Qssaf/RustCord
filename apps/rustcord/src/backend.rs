@@ -37,7 +37,7 @@ pub mod react_from {
 
 pub enum Command {
     /// Rencord's ChatExporter: write a channel's history to a file.
-    ExportChat(Box<crate::ui::chat_export::ExportRequest>),
+    ExportChat(Box<crate::ui::chat_exporter::ExportRequest>),
     /// Start a session (at launch, on a switch of account, on Ctrl+R),
     /// replacing the one before. Its events carry `session`, so the app can
     /// ignore what a replaced session still sends.
@@ -102,7 +102,10 @@ pub enum Command {
     AcceptSuggestion { user: Id },
     /// Add a friend again, with the captcha the person solved for it
     /// (`stranger`: the request was confirmed as a stranger's).
-    AddFriendSolved { user: Id, captcha: discord::model::CaptchaAnswer, stranger: bool },
+    AddFriendSolved { user: Id, captcha: discord::model::CaptchaAnswer, request: discord::http::FriendRequest },
+    /// Block someone, or unblock them, in the friend-list queue like the rest.
+    /// Answered as `Event::Api` under `tag`; `location` as in `Relationship`.
+    Block { tag: String, user: Id, on: bool, location: Option<&'static str> },
     /// A page of a channel's pins: the newest, or those pinned `before`
     /// the given `pinned_at`.
     FetchPins { channel: Id, before: Option<String> },
@@ -149,6 +152,7 @@ pub enum Command {
     /// Game names / icons for Game Collection.
     FetchApps(Vec<Id>),
     /// Ignore someone (Discord's "Ignore"), or stop ignoring them.
+    /// `location` as in `Relationship`.
     Ignore { user: Id, on: bool, location: &'static str },
     /// Op 8: member info (roles, nickname) for these users in a server.
     RequestMembers { guild: Id, users: Vec<Id> },
@@ -233,7 +237,9 @@ pub enum Command {
     DetectedGame(Option<serde_json::Value>),
     /// Download Discord's list of detectable games (sending the saved list's ETag) and save it.
     FetchDetectables(Option<String>),
-    /// How loud one person plays (0.0–2.0; 0 for a local mute). Kept for later calls too.
+    /// Is this site on Discord's list of harmful ones (see `bad_domains`)?
+    CheckDomain(String),
+    /// How loud one person plays (0.0–5.0; 0 for a local mute). Kept for later calls too.
     VoiceUserVolume { user: Id, volume: f32 },
     /// The call's outgoing voice bitrate (bit/s), from its channel.
     VoiceBitrate(u32),
@@ -241,6 +247,7 @@ pub enum Command {
     VoicePrioritySpeaker { user: Id, on: bool },
     /// Whether you may, in the call's channel.
     VoiceMayPrioritise(bool),
+    CompareRegions(std::sync::mpsc::Sender<Vec<voice::RegionLatency>>),
     /// Any REST call (settings screens use this): the answer comes back as
     /// `Event::Api` with the same `tag`.
     Api { tag: String, method: reqwest::Method, path: String, body: Option<serde_json::Value> },
@@ -324,6 +331,19 @@ pub fn page_request(request: discord::http::PageRequest, wanted: std::sync::Arc<
     });
 }
 
+/// A lookup's outcome, as the cards read it.
+fn looked_up<E: std::fmt::Display>(result: Result<discord::http::InviteLookup, E>) -> crate::invites::Answer {
+    use crate::invites::Answer;
+    match result {
+        Ok(discord::http::InviteLookup::Answered { status, body }) => {
+            let retry_after = body["retry_after"].as_f64();
+            Answer::Status { status, body, retry_after }
+        }
+        Ok(discord::http::InviteLookup::Held(_)) => Answer::Held,
+        Err(e) => Answer::Failed(format!("{e:#}")),
+    }
+}
+
 pub enum Event {
     Gateway(GatewayEvent),
     /// Discord refused the login on a request: the session is over, as
@@ -338,9 +358,9 @@ pub enum Event {
     CachedMessages { channel: Id, list: Option<Vec<Message>> },
     SendFailed { channel: Id, nonce: String, error: String },
     /// Discord wants a captcha solved before it takes this friend request.
-    FriendCaptcha { user: Id, challenge: crate::captcha_view::Challenge, stranger: bool },
+    FriendCaptcha { user: Id, challenge: crate::captcha_view::Challenge, request: discord::http::FriendRequest },
     /// Discord wants a captcha solved before it takes this friend request by username.
-    FriendRequestCaptcha { name: String, challenge: crate::captcha_view::Challenge },
+    FriendRequestCaptcha { name: String, note: Option<String>, challenge: crate::captcha_view::Challenge },
     /// Accepting this person's friend request needs confirming: you share
     /// no friends or small servers with them.
     FriendStranger { user: Id },
@@ -395,6 +415,8 @@ pub enum Event {
     Bytes { url: String, result: Result<std::sync::Arc<[u8]>, String> },
     /// Discord's list of detectable games was saved (how many games it has here).
     DetectablesSaved(Result<usize, String>),
+    /// What [`Command::CheckDomain`] asked.
+    DomainChecked { host: String, harmful: bool },
     /// Account settings (folders, status, custom status) from settings-proto.
     Settings(discord::settings_proto::UserSettings),
     /// A page of pins (`before`: which page it answers).
@@ -636,16 +658,21 @@ struct RelJob {
 }
 
 enum RelOp {
-    Add,
-    /// Accept someone's request.
-    Accept,
-    /// Add someone Discord suggested (Friends → Suggestions).
-    Suggested,
+    /// Accept or send a request (again with a solved captcha, if it has one).
+    Add { request: discord::http::FriendRequest, captcha: Option<discord::model::CaptchaAnswer> },
     Remove,
-    /// Accept a stranger's request once you've confirmed it.
-    AcceptStranger,
-    /// Add again with a solved captcha.
-    Solved { captcha: discord::model::CaptchaAnswer, stranger: bool },
+    /// Block or unblock, answered under `tag`.
+    Block { tag: String, on: bool },
+}
+
+impl RelOp {
+    /// Tell the app what became of a change to `user`.
+    fn done(self, em: &Emitter, user: Id, result: Result<(), String>) {
+        match self {
+            RelOp::Block { tag, .. } => em.emit(Event::Api { tag, result: result.map(|()| serde_json::Value::Null) }),
+            RelOp::Add { .. } | RelOp::Remove => em.emit(Event::RelationshipDone { user, ok: result.is_ok() }),
+        }
+    }
 }
 
 /// Gap between two friend-list changes: a person clicking through a list.
@@ -657,17 +684,7 @@ const REL_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
 /// Discord said "slow down" (429) during a change: nothing more for this long.
 const REL_BACKOFF: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// `confirm_stranger_request` of a request sent again with its captcha: as
-/// the first try had it (none for adding someone new).
-fn solved_confirmation(stranger: bool, accepting: bool) -> Option<bool> {
-    if stranger {
-        Some(true)
-    } else {
-        accepting.then_some(false)
-    }
-}
-
-/// Friend-list changes (accept, add, decline, remove) go out one at a time,
+/// Friend-list changes (accept, add, decline, remove, block) go out one at a time,
 /// paced like a person clicking, never all at once. Accepting many requests
 /// in a burst (each its own parallel request, none saying where it was
 /// clicked) got an account locked by Discord until its password was reset.
@@ -678,9 +695,12 @@ async fn relationship_queue(mut rx: UnboundedReceiver<RelJob>) {
     let mut backoff_until: Option<Instant> = None;
     // Where each person's last change was clicked (for the follow-ups).
     let mut locations: std::collections::HashMap<Id, &'static str> = std::collections::HashMap::new();
-    // Whose last change answers their request, so a captcha retry says so again.
-    let mut accepting: std::collections::HashSet<Id> = std::collections::HashSet::new();
-    while let Some(job) = rx.recv().await {
+    // Another session's changes, set aside when one session's were dropped.
+    let mut kept: VecDeque<RelJob> = VecDeque::new();
+    while let Some(job) = match kept.pop_front() {
+        Some(job) => Some(job),
+        None => rx.recv().await,
+    } {
         let now = Instant::now();
         while recent.front().is_some_and(|t| now.duration_since(*t) > REL_WINDOW) {
             recent.pop_front();
@@ -693,11 +713,13 @@ async fn relationship_queue(mut rx: UnboundedReceiver<RelJob>) {
             ready = ready.max(b);
         }
         if ready > now {
-            log::info!("friends: next friend-list change in {:.1}s ({} queued)", (ready - now).as_secs_f32(), rx.len() + 1);
+            log::info!("friends: next friend-list change in {:.1}s ({} queued)", (ready - now).as_secs_f32(), rx.len() + kept.len() + 1);
             tokio::time::sleep_until(tokio::time::Instant::from_std(ready)).await;
         }
 
         let RelJob { http, em, user, op, location } = job;
+        // (For a block web doesn't always name the place.)
+        let said = location;
         let location = match location {
             Some(l) => {
                 locations.insert(user, l);
@@ -705,23 +727,11 @@ async fn relationship_queue(mut rx: UnboundedReceiver<RelJob>) {
             }
             None => locations.get(&user).copied().unwrap_or("Friends"),
         };
-        match op {
-            RelOp::Accept => {
-                accepting.insert(user);
-            }
-            RelOp::Add | RelOp::Remove => {
-                accepting.remove(&user);
-            }
-            _ => {}
-        }
         let limited = discord::http::rate_limit_count();
-        let (add, result) = match &op {
-            RelOp::Add => (true, http.add_friend(user, location).await),
-            RelOp::Accept => (true, http.add_friend_with(user, None, Some(false), location).await),
-            RelOp::Suggested => (true, http.add_suggested_friend(user, location).await),
-            RelOp::Remove => (false, http.remove_relationship(user, location).await),
-            RelOp::AcceptStranger => (true, http.add_friend_with(user, None, Some(true), location).await),
-            RelOp::Solved { captcha, stranger } => (true, http.add_friend_with(user, Some(captcha), solved_confirmation(*stranger, accepting.contains(&user)), location).await),
+        let result = match &op {
+            RelOp::Add { request, captcha } => http.add_friend(user, *request, captcha.as_ref(), location).await,
+            RelOp::Block { on, .. } => http.set_blocked(user, *on, said).await,
+            RelOp::Remove => http.remove_relationship(user, location).await,
         };
         let sent = Instant::now();
         last = Some(sent);
@@ -732,7 +742,7 @@ async fn relationship_queue(mut rx: UnboundedReceiver<RelJob>) {
         }
 
         let mut stop = None;
-        let ok = result.is_ok();
+        let mut answer = result.as_ref().map(|_| ()).map_err(|e| format!("{e:#}"));
         if let Err(e) = result {
             let error = format!("{e:#}");
             let code = discord::http::ApiError::code_of(&e);
@@ -741,37 +751,58 @@ async fn relationship_queue(mut rx: UnboundedReceiver<RelJob>) {
             let needs_confirming = code == Some(discord::http::STRANGER_REQUEST_NEEDS_CONFIRMATION);
             match &op {
                 // A stranger's request: Discord asks you to confirm (like its client does).
-                RelOp::Add | RelOp::Accept | RelOp::Solved { stranger: false, .. } if needs_confirming => {
+                RelOp::Add { request, .. } if needs_confirming && !request.stranger => {
                     log::info!("friends: accepting {user}'s request needs confirming (no mutual friends or small servers)");
                     em.emit(Event::FriendStranger { user });
                 }
-                RelOp::Solved { .. } => {
+                RelOp::Add { captcha: Some(_), .. } => {
                     let error = if captcha.is_some() { crate::i18n::tr("Discord didn't accept the captcha. Try again.").to_string() } else { error };
                     em.emit(Event::Error(crate::i18n::trf("Couldn't add friend: {error}", &[("error", &error)])));
                     stop = Some("Discord wanted a captcha");
                 }
-                _ => match captcha.filter(|_| add) {
-                    Some(challenge) => {
-                        em.emit(Event::FriendCaptcha { user, challenge, stranger: matches!(op, RelOp::AcceptStranger) });
+                RelOp::Add { request, captcha: None } if captcha.is_some() => {
+                    if let Some(challenge) = captcha {
+                        em.emit(Event::FriendCaptcha { user, challenge, request: *request });
+                    }
+                    stop = Some("Discord wanted a captcha");
+                }
+                op => {
+                    // (Only friend requests can be sent again with one solved.)
+                    let error = if captcha.is_some() {
                         stop = Some("Discord wanted a captcha");
+                        crate::i18n::tr("Discord wanted a captcha").to_string()
+                    } else {
+                        error
+                    };
+                    match op {
+                        // (Whoever asked for a block says why it failed.)
+                        RelOp::Block { .. } => answer = Err(error),
+                        RelOp::Add { request, .. } if request.stranger => em.emit(Event::Error(crate::i18n::trf("Couldn't accept the friend request: {error}", &[("error", &error)]))),
+                        _ => em.emit(Event::Error(crate::i18n::trf("Couldn't update friend: {error}", &[("error", &error)]))),
                     }
-                    None => {
-                        let what = if matches!(op, RelOp::AcceptStranger) { "Couldn't accept the friend request: {error}" } else { "Couldn't update friend: {error}" };
-                        em.emit(Event::Error(crate::i18n::trf(what, &[("error", &error)])));
-                        // Signed out, locked or asked to verify: don't keep going.
-                        if matches!(status, Some(401 | 403)) || code == Some(40002) {
-                            stop = Some("Discord refused the change");
-                        }
+                    // Signed out, locked or asked to verify: don't keep going.
+                    if matches!(status, Some(401 | 403)) || code == Some(40002) {
+                        stop = Some("Discord refused the change");
                     }
-                },
+                }
             }
         }
-        em.emit(Event::RelationshipDone { user, ok });
+        op.done(&em, user, answer);
         if let Some(why) = stop {
             let mut dropped = 0;
+            let mut waiting = std::mem::take(&mut kept);
             while let Ok(j) = rx.try_recv() {
-                dropped += 1;
-                j.em.emit(Event::RelationshipDone { user: j.user, ok: false });
+                waiting.push_back(j);
+            }
+            for j in waiting {
+                // (It was this account's change Discord stopped, not another's.)
+                if j.em.session != em.session {
+                    kept.push_back(j);
+                    continue;
+                }
+                // (A block says so itself.)
+                dropped += usize::from(!matches!(j.op, RelOp::Block { .. }));
+                j.op.done(&j.em, j.user, Err(crate::i18n::tr(why).to_string()));
             }
             if dropped > 0 {
                 log::warn!("friends: {why}; dropped {dropped} queued friend-list changes");
@@ -1352,15 +1383,7 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
             Command::LookupInvite { key, path, card } => {
                 let (http, em) = (http.clone(), em.clone());
                 tokio::spawn(async move {
-                    use crate::invites::Answer;
-                    let answer = match http.lookup_invite(&path, card).await {
-                        Ok(discord::http::InviteLookup::Answered { status, body }) => {
-                            let retry_after = body["retry_after"].as_f64();
-                            Answer::Status { status, body, retry_after }
-                        }
-                        Ok(discord::http::InviteLookup::Held(_)) => Answer::Held,
-                        Err(e) => Answer::Failed(format!("{e:#}")),
-                    };
+                    let answer = looked_up(http.lookup_invite(&path, card).await);
                     em.emit(Event::InviteLookedUp { key, answer });
                 });
             }
@@ -1454,7 +1477,7 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                     let error = format!("{e:#}");
                     // Asked once: a second challenge means the answer wasn't taken.
                     match crate::captcha_view::Challenge::from_error(&error) {
-                        Some(challenge) if captcha.is_none() => em.emit(Event::FriendRequestCaptcha { name, challenge }),
+                        Some(challenge) if captcha.is_none() => em.emit(Event::FriendRequestCaptcha { name, note, challenge }),
                         Some(_) => em.emit(Event::FriendRequest(Err(crate::i18n::tr("Discord didn't accept the captcha. Try again.").into()))),
                         None => em.emit(Event::FriendRequest(Err(friend_request_error(e.downcast_ref(), &error, &name)))),
                     }
@@ -1636,6 +1659,12 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                 if let Some(g) = &gateway {
                     let _ = g.send(GatewayCommand::Send(payload));
                 }
+            }
+            Command::CompareRegions(reply) => {
+                let client = http.plain_client().clone();
+                tokio::spawn(async move {
+                    let _ = reply.send(crate::rtc_regions::compare(&client).await);
+                });
             }
             Command::VoiceBitrate(bitrate) => {
                 log::info!("voice: sending at the channel's {} kbit/s", bitrate / 1000);
@@ -2161,21 +2190,22 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                 });
             }
             Command::Relationship { user, add, accept, location } => {
-                let op = match (add, accept) {
-                    (true, true) => RelOp::Accept,
-                    (true, false) => RelOp::Add,
-                    (false, _) => RelOp::Remove,
-                };
+                let op = if add { RelOp::Add { request: discord::http::FriendRequest { accept, ..Default::default() }, captcha: None } } else { RelOp::Remove };
                 let _ = rel_queue.send(RelJob { http: http.clone(), em: em.clone(), user, op, location: Some(location).filter(|l| !l.is_empty()) });
             }
             Command::AcceptSuggestion { user } => {
-                let _ = rel_queue.send(RelJob { http: http.clone(), em: em.clone(), user, op: RelOp::Suggested, location: Some("Friends") });
+                let request = discord::http::FriendRequest { suggested: true, ..Default::default() };
+                let _ = rel_queue.send(RelJob { http: http.clone(), em: em.clone(), user, op: RelOp::Add { request, captcha: None }, location: Some("Friends") });
             }
             Command::AcceptStranger { user } => {
-                let _ = rel_queue.send(RelJob { http: http.clone(), em: em.clone(), user, op: RelOp::AcceptStranger, location: None });
+                let request = discord::http::FriendRequest { accept: true, stranger: true, ..Default::default() };
+                let _ = rel_queue.send(RelJob { http: http.clone(), em: em.clone(), user, op: RelOp::Add { request, captcha: None }, location: None });
             }
-            Command::AddFriendSolved { user, captcha, stranger } => {
-                let _ = rel_queue.send(RelJob { http: http.clone(), em: em.clone(), user, op: RelOp::Solved { captcha, stranger }, location: None });
+            Command::AddFriendSolved { user, captcha, request } => {
+                let _ = rel_queue.send(RelJob { http: http.clone(), em: em.clone(), user, op: RelOp::Add { request, captcha: Some(captcha) }, location: None });
+            }
+            Command::Block { tag, user, on, location } => {
+                let _ = rel_queue.send(RelJob { http: http.clone(), em: em.clone(), user, op: RelOp::Block { tag, on }, location });
             }
             Command::PageRequest { request, wanted, reply } => page_request(request, wanted, reply),
             Command::BrowserLogin { id, patience, stop } => {
@@ -2225,7 +2255,7 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
             }
             Command::ExportChat(req) => {
                 let (http, ctx) = (http.clone(), em.ctx().cloned());
-                tokio::spawn(crate::ui::chat_export::run(http, *req, ctx));
+                tokio::spawn(crate::ui::chat_exporter::run(http, *req, ctx));
             }
             Command::FetchMessages { channel, page } => {
                 let (http, em) = (http.clone(), em.clone());
@@ -2360,6 +2390,13 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                     em.emit(Event::DetectablesSaved(result));
                 });
             }
+            Command::CheckDomain(host) => {
+                let (client, em) = (http.plain_client().clone(), em.clone());
+                tokio::spawn(async move {
+                    let harmful = harmful_site(&client, host.clone()).await;
+                    em.emit(Event::DomainChecked { host, harmful });
+                });
+            }
         }
     }
 }
@@ -2427,7 +2464,31 @@ async fn resolve_rpc_assets(
 /// Discord's list of detectable games, as Discord's apps ask for it (with
 /// the saved list's ETag), read and saved off the async threads.
 async fn fetch_detectables(client: &reqwest::Client, etag: Option<String>) -> Result<usize, String> {
-    let url = crate::games::LIST_URL;
+    let list = fetch_list(client, crate::games::LIST_URL, etag, crate::games::LIST_MAX_BYTES).await?;
+    let save = move || crate::games::save_list(list.as_ref().map(|(body, etag)| (body.as_slice(), etag.as_deref())));
+    tokio::task::spawn_blocking(save).await.map_err(|e| e.to_string())?
+}
+
+/// Whether Discord's list of harmful sites names `host`. The list is asked for
+/// first when the saved one is a day old; if it doesn't come, the old one has to do.
+async fn harmful_site(client: &reqwest::Client, host: String) -> bool {
+    use crate::bad_domains as sites;
+    let (etag, old) = tokio::task::spawn_blocking(sites::saved).await.unwrap_or((None, true));
+    if old {
+        let saved = match fetch_list(client, sites::LIST_URL, etag, sites::LIST_MAX_BYTES).await {
+            Ok(list) => tokio::task::spawn_blocking(move || sites::save(list.as_ref().map(|(body, etag)| (body.as_slice(), etag.as_deref())))).await.unwrap_or_else(|e| Err(e.to_string())),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = saved {
+            log::warn!("links: Discord's list of harmful sites didn't arrive: {e}");
+        }
+    }
+    tokio::task::spawn_blocking(move || sites::lists(&host)).await.unwrap_or(false)
+}
+
+/// A list from Discord's CDN with its ETag, at most `most` bytes long; None
+/// when the one saved with `etag` is still the newest.
+async fn fetch_list(client: &reqwest::Client, url: &str, etag: Option<String>, most: usize) -> Result<Option<(Vec<u8>, Option<String>)>, String> {
     let sent = std::time::Instant::now();
     let mut req = client.get(url);
     if let Some(etag) = &etag {
@@ -2437,7 +2498,7 @@ async fn fetch_detectables(client: &reqwest::Client, etag: Option<String>) -> Re
     let status = resp.status();
     if status == reqwest::StatusCode::NOT_MODIFIED {
         discord::reqlog::record_media("GET", url, sent, Some(304), 0, None);
-        return tokio::task::spawn_blocking(|| crate::games::save_list(None)).await.map_err(|e| e.to_string())?;
+        return Ok(None);
     }
     if !status.is_success() {
         discord::reqlog::record_media("GET", url, sent, Some(status.as_u16()), 0, None);
@@ -2446,14 +2507,14 @@ async fn fetch_detectables(client: &reqwest::Client, etag: Option<String>) -> Re
     let new_etag = resp.headers().get(reqwest::header::ETAG).and_then(|v| v.to_str().ok()).map(String::from);
     let mut body = Vec::new();
     while let Some(chunk) = resp.chunk().await.map_err(|e| e.without_url().to_string())? {
-        if body.len() + chunk.len() > crate::games::LIST_MAX_BYTES {
+        if body.len() + chunk.len() > most {
             discord::reqlog::record_media("GET", url, sent, Some(status.as_u16()), body.len() as u64, Some("too big; not read".into()));
             return Err("the list is too big".into());
         }
         body.extend_from_slice(&chunk);
     }
     discord::reqlog::record_media("GET", url, sent, Some(status.as_u16()), body.len() as u64, None);
-    tokio::task::spawn_blocking(move || crate::games::save_list(Some((&body, new_etag.as_deref())))).await.map_err(|e| e.to_string())?
+    Ok(Some((body, new_etag)))
 }
 
 /// Why Discord refused a friend request, in its Add Friend form's words
@@ -2706,6 +2767,17 @@ pub fn spawn_wallpaper_fetch(client: reqwest::Client, url: String, backdrop: ren
 }
 
 async fn fetch_wallpaper(client: &reqwest::Client, url: &str, backdrop: rencord::theme::Backdrop, view: [f32; 2]) -> Result<(egui::ColorImage, [u8; 3]), String> {
+    if let Some(own) = crate::ui::own_look::file_of(url) {
+        let bytes = tokio::fs::read(own).await.map_err(|e| e.to_string())?;
+        return prepare_wallpaper(bytes, backdrop, view).await;
+    }
+    // (A picture the theme carries in itself.)
+    if let Some((_, inline)) = url.strip_prefix("data:image/").and_then(|data| data.split_once(";base64,")) {
+        use base64::Engine;
+        let text: String = inline.split_whitespace().collect();
+        let bytes = base64::engine::general_purpose::STANDARD_NO_PAD.decode(text.trim_end_matches('=')).map_err(|e| e.to_string())?;
+        return prepare_wallpaper(bytes, backdrop, view).await;
+    }
     if !url.starts_with("https://") {
         return Err("only https:// pictures are loaded".into());
     }
@@ -2755,13 +2827,22 @@ async fn fetch_wallpaper(client: &reqwest::Client, url: &str, backdrop: rencord:
             body
         }
     };
+    prepare_wallpaper(bytes, backdrop, view).await
+}
+
+/// Decoded, fitted into [`WALLPAPER_MAX_SIZE`] and with `backdrop` applied,
+/// off the UI thread.
+async fn prepare_wallpaper(bytes: Vec<u8>, backdrop: rencord::theme::Backdrop, view: [f32; 2]) -> Result<(egui::ColorImage, [u8; 3]), String> {
     tokio::task::spawn_blocking(move || {
         crate::net_images::survive_panic("wallpaper", || {
             let picture = crate::net_images::decode_limited(&bytes).map_err(|e| format!("not a picture RustCord can show ({e})"))?;
             let (w, h) = WALLPAPER_MAX_SIZE;
-            let picture = if picture.width() > w || picture.height() > h { picture.resize(w, h, image::imageops::FilterType::Triangle) } else { picture };
+            let texture = crate::wallpaper_filter::is_texture(picture.width(), picture.height());
+            let picture = if !texture && (picture.width() > w || picture.height() > h) { picture.resize(w, h, image::imageops::FilterType::Triangle) } else { picture };
+            let rgba = picture.into_rgba8();
+            let rgba = if texture { crate::wallpaper_filter::tiled(&rgba, view.map(|side| side as u32), (w, h)) } else { rgba };
             // (The theme's blur, once here rather than on every frame.)
-            let rgba = crate::wallpaper_filter::apply(picture.into_rgba8(), backdrop, view);
+            let rgba = crate::wallpaper_filter::apply(rgba, backdrop, view);
             let average = crate::wallpaper_filter::average(&rgba);
             let size = [rgba.width() as usize, rgba.height() as usize];
             Ok((crate::net_images::rgba_into_image(size, rgba.into_raw()), average))
@@ -2790,13 +2871,6 @@ async fn account_request(http: &Http, method: reqwest::Method, path: &str, body:
 mod tests {
     use super::{new_ack_session, not_a_theme, AckQueue};
     use reqwest::StatusCode;
-
-    #[test]
-    fn a_captcha_retry_confirms_as_the_first_try_did() {
-        assert_eq!(super::solved_confirmation(false, true), Some(false));
-        assert_eq!(super::solved_confirmation(false, false), None);
-        assert_eq!(super::solved_confirmation(true, true), Some(true));
-    }
 
     #[test]
     fn voice_toggle_burst() {

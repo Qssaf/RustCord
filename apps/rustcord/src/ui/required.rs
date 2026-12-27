@@ -175,7 +175,7 @@ impl RustCord {
     fn required_captcha(&mut self) {
         let challenge = Challenge { service: Service::Recaptcha, sitekey: RECAPTCHA_KEY.into(), rqdata: None, rqtoken: None, session_id: None };
         let call = ApiCall::post(CAPTCHA, "/users/@me/captcha/verify", Value::Null);
-        self.captcha = Some(CaptchaPrompt { msg: Default::default(), friend: None, friend_stranger: false, friend_name: None, server: None, profile_save: false, gift: None, api: Some(Box::new(call)), challenge, view: None, rect: None, error: None });
+        self.captcha = Some(CaptchaPrompt { msg: Default::default(), friend: None, friend_request: Default::default(), friend_name: None, server: None, profile_save: false, gift: None, api: Some(Box::new(call)), challenge, view: None, rect: None, error: None });
     }
 
     /// The screen's captcha is solved: its answer is the whole request.

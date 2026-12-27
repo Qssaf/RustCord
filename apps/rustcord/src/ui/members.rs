@@ -174,13 +174,17 @@ impl RustCord {
             ui.multiply_opacity(0.3);
         }
         let av = Rect::from_center_size(pos2(inner.left() + 24.0, inner.center().y), vec2(32.0, 32.0));
-        let name = nick.clone().unwrap_or_else(|| crate::streamer::name(user).into_owned());
+        let own = discord::looks::of(user.id).unwrap_or_default();
+        let name = own.name.map(String::from).or_else(|| nick.clone()).unwrap_or_else(|| crate::streamer::name(user).into_owned());
         paint_avatar(ui, av, Some(self.avatar_in(Some(gid), user, 64, resp.hovered())), &name);
         if let Some(deco) = self.decoration_in(Some(gid), user, resp.hovered()) {
             egui::Image::new(deco).paint_at(ui, av.expand(av.width() * 0.1));
         }
-        if !dim {
-            paint_status_dot(ui, av.right_bottom() - vec2(3.0, 3.0), 5.0, if presence.on_mobile() { "mobile" } else { &presence.status }, if resp.hovered() { super::over(t.bg_primary, t.bg_hover) } else { t.bg_primary });
+        let ring = if resp.hovered() { super::over(t.bg_primary, t.bg_hover) } else { t.bg_primary };
+        if let Some(left) = self.current_channel.and_then(|c| self.typing_in(c, Some(user.id))) {
+            super::typing_dots::paint_status(ui, av.right_bottom() - vec2(3.0, 3.0), &presence.status, ring, left);
+        } else if !dim {
+            paint_status_dot(ui, av.right_bottom() - vec2(3.0, 3.0), 5.0, if presence.on_mobile() { "mobile" } else { &presence.status }, ring);
         }
         let sub = super::SubLine::of(presence);
         let painter = ui.painter_at(inner.with_max_x(inner.right() - 4.0));
@@ -189,10 +193,13 @@ impl RustCord {
         let coloured = super::ROLE_COLORS.load(std::sync::atomic::Ordering::Relaxed) == 0;
         let role_color = self.store.role_color(Some(gid), roles);
         let style_color = super::name_style_colors(user).and_then(|c| c.first().copied()).map(|c| Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8));
-        let color = match role_color {
-            Some(c) if coloured => rgb(c),
-            Some(_) => t.interactive_normal,
-            None => style_color.unwrap_or(t.interactive_normal),
+        let own_color = own.color.map(rgb).or_else(|| self.irc_color(user.id, role_color.is_some(), false, true));
+        let in_voice = self.shown_voice(user.id, "showInMemberList");
+        let color = match (own_color, role_color) {
+            (Some(own), _) => own,
+            (None, Some(c)) if coloured => rgb(c),
+            (None, Some(_)) => t.interactive_normal,
+            (None, None) => style_color.unwrap_or(t.interactive_normal),
         };
         let y = if sub.is_some() { inner.center().y - 8.0 } else { inner.center().y };
         // What stands after the name keeps its room: a long name ends in "…"
@@ -204,13 +211,14 @@ impl RustCord {
             + super::bot_badge_width(&painter, user).map_or(0.0, |w| w + 4.0)
             + if staff.is_some() || crowned { 18.0 } else { 0.0 }
             + if m.boosting_since.is_some() { 17.0 } else { 0.0 }
-            + if platforms.is_some() { super::platform_indicators_width(&presence.client_status) } else { 0.0 };
+            + if platforms.is_some() { super::platform_indicators_width(&presence.client_status) } else { 0.0 }
+            + if in_voice.is_some() { super::vencord_extras::SPEAKER } else { 0.0 };
         let room = inner.right() - 4.0 - (av.right() + 12.0) - after;
         let galley = super::media_viewer::elided(ui, &name, font, color, room.max(24.0));
         let name_w = galley.size().x;
         let name_pos = pos2(av.right() + 12.0, y - galley.size().y / 2.0);
         // A gradient role colour slides and glows while the row is hovered, as in Discord.
-        let gradient = if coloured { self.store.role_gradient(Some(gid), roles) } else { None };
+        let gradient = if coloured && own_color.is_none() { self.store.role_gradient(Some(gid), roles) } else { None };
         match gradient.and_then(|c| super::role_style::RoleGradient::new(c, t.light)) {
             Some(g) => super::role_style::paint(&painter, name_pos, &galley, g, resp.hovered(), resp.hovered()),
             None => painter.galley(name_pos, galley, color),
@@ -249,6 +257,10 @@ impl RustCord {
             if w > 0.0 {
                 x += 5.0 + w;
             }
+        }
+        if let Some(channel) = in_voice {
+            self.paint_speaker(ui, &painter, x + 5.0, y, channel, t, &resp);
+            x += super::vencord_extras::SPEAKER;
         }
         if !dim {
             let shapes = super::nameplate_shapes(ui, inner, 6.0, user, super::Plate::MemberList, resp.hovered(), false, Some(x));
@@ -844,7 +856,7 @@ impl RustCord {
 
     /// A search result: the message with its attachments and embeds, as in
     /// the chat.
-    fn message_card(&self, ui: &mut Ui, m: &Message, actions: &mut Vec<super::chat::UiAction>) -> egui::Response {
+    pub(super) fn message_card(&self, ui: &mut Ui, m: &Message, actions: &mut Vec<super::chat::UiAction>) -> egui::Response {
         let t = &self.theme;
         Frame::none()
             .fill(t.bg_primary)
@@ -892,6 +904,10 @@ impl RustCord {
 
     /// Search results panel (replaces the member list while open).
     pub fn search_panel(&mut self, ui: &mut Ui) {
+        if let Some((sent, tab)) = self.search_sent.as_ref().and_then(|s| Some((s.clone(), s.gallery?))) {
+            self.gallery_panel(ui, sent, tab);
+            return;
+        }
         let t = self.theme.clone();
         let Some((query, result)) = self.search.clone() else { return };
         let in_dm = self.current_channel.and_then(|c| self.store.channels.get(&c)).is_some_and(|c| c.guild_id.is_none());
@@ -1091,12 +1107,12 @@ fn shunned_results(blocked: usize, ignored: usize, open: bool) -> Option<String>
 /// Results on a search page.
 const PAGE: u32 = discord::http::SEARCH_PAGE;
 /// The most results Discord web pages through (400 pages).
-const SEARCH_MAX_RESULTS: u64 = 10_000;
+pub(super) const SEARCH_MAX_RESULTS: u64 = 10_000;
 
 /// Discord's pager (its Paginator with 5 pages in view): Previous, the
 /// first page, a gap, the pages round this one, a gap, the last page, Next.
 /// A gap can be clicked to type a page. Returns the page picked.
-fn pager(ui: &mut Ui, t: &crate::style::Theme, page: u32, pages: u32, limited: bool) -> Option<u32> {
+pub(super) fn pager(ui: &mut Ui, t: &crate::style::Theme, page: u32, pages: u32, limited: bool) -> Option<u32> {
     let mut picked = None;
     let gap_id = egui::Id::new("search_pager_gap");
     let items = pager_items(page, pages);

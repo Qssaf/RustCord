@@ -282,7 +282,7 @@ impl ImageLoader for FastImages {
     }
 
     fn load(&self, ctx: &egui::Context, uri: &str, hint: SizeHint) -> ImageLoadResult {
-        let web = uri.starts_with("https://");
+        let web = uri.starts_with("https://") || uri.starts_with(crate::ui::person_look::SCHEME);
         // The player's frames aren't this loader's. (A GIF is: its first frame.)
         let video_frame = crate::video::split_frame_uri(uri).is_some();
         if !web || video_frame {
@@ -689,6 +689,16 @@ fn read_file(path: &std::path::Path) -> Option<Arc<[u8]>> {
     Some(buf)
 }
 
+/// Earlier avatars are cache-only. Never fall back to a download on a miss.
+pub(crate) fn cached_avatar(url: &str) -> Option<Arc<[u8]>> {
+    if let Some(Entry::Ready(bytes, ..)) = FILES.get()?.lock().ok()?.get(url) {
+        return Some(bytes.clone());
+    }
+    let file = FETCHER.get()?.disk.as_ref()?.join(DISK.snapshot().name(url, false)?);
+    if file.metadata().ok()?.len() > 512 * 1024 { return None; }
+    read_file(&file)
+}
+
 /// The disk cache's folder (under RustCord's cache folder).
 const DISK_DIR: &str = "img-v2";
 
@@ -864,6 +874,9 @@ const CALL_OFF_CHECK: Duration = Duration::from_millis(25);
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn fetch_uncached(url: &str, deadline: Instant, cancelled: &dyn Fn() -> bool) -> Option<Arc<[u8]>> {
     let url = without_fragment(url);
+    if let Some(own) = crate::ui::person_look::file_of(url) {
+        return read_file(&own);
+    }
     // (Never plain http, as for every picture.)
     if !url.starts_with("https://") {
         return None;
@@ -1103,8 +1116,10 @@ impl BytesLoader for NetImages {
     }
 
     fn load(&self, ctx: &egui::Context, uri: &str) -> BytesLoadResult {
+        // A picture of your own for somebody is a file of RustCord's.
+        let own = crate::ui::person_look::file_of(uri);
         // (Never plain http: anyone on the network could read or swap the picture.)
-        if !uri.starts_with("https://") {
+        if own.is_none() && !uri.starts_with("https://") {
             return Err(LoadError::NotSupported);
         }
         let uri = without_fragment(uri);
@@ -1130,6 +1145,7 @@ impl BytesLoader for NetImages {
         let disk = self.disk.clone();
         self.runtime.spawn(async move {
             // On disk from an earlier run? Then no download at all.
+            let is_own = own.is_some();
             let wanted = |c: &mut HashMap<String, Entry>| {
                 if !matches!(c.get(&url), Some(Entry::Pending(g)) if *g == generation) {
                     return false;
@@ -1141,8 +1157,7 @@ impl BytesLoader for NetImages {
                 true
             };
             let file = disk.and_then(|dir| state.name(&url, playback).map(|name| (dir, name)));
-            if let Some((dir, name)) = &file {
-                let path = dir.join(name);
+            if let Some(path) = own.or_else(|| file.as_ref().map(|(dir, name)| dir.join(name))) {
                 let read = tokio::task::spawn_blocking(move || read_file(&path)).await;
                 if let Ok(Some(bytes)) = read {
                     if let Ok(mut c) = cache.lock() {
@@ -1153,6 +1168,13 @@ impl BytesLoader for NetImages {
                     ctx.request_repaint();
                     return;
                 }
+            }
+            if is_own {
+                if let Ok(mut c) = cache.lock() {
+                    c.insert(url, Entry::Failed("the file is gone".into(), Instant::now()));
+                }
+                ctx.request_repaint();
+                return;
             }
             let _permit = permits.acquire_owned().await;
             // Forgotten while it waited its turn (its popout closed, the

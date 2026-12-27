@@ -417,7 +417,7 @@ async fn local_voice_exchange(guild: bool) {
     // The code to compare is the one the other person sees, and what was lost is told.
     let said = seen.iter().rev().find_map(|s| if let Status::PrivacyCode(Some(code)) = s { Some(code) } else { None }).unwrap();
     assert_eq!(said.map(|group| format!("{group:05}")).concat(), code);
-    assert!(seen.contains(&Status::Loss(64)));
+    assert!(seen.contains(&Status::Quality { jitter_ms: 0, loss: 64 }));
     // Progress order up to the first readiness.
     let progress: Vec<_> = seen
         .iter()
@@ -1035,6 +1035,8 @@ async fn our_camera_is_announced_encrypted_and_sent() {
         cursor: false,
         audio: false,
         follow: false,
+        native: (64, 64),
+        share: false,
     };
     let video = crate::screen::Video {
         settings,

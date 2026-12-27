@@ -147,7 +147,7 @@ impl Toggle {
         Some(match self {
             Toggle::Mute | Toggle::Deafen | Toggle::Disconnect | Toggle::SwitchVoice | Toggle::QuickSwitcher => return None,
             Toggle::NewTab | Toggle::CloseTab | Toggle::NextTab | Toggle::PreviousTab => return None,
-            Toggle::ScreenShare => "Toggle to start/stop streaming in your current voice channel. Streams can only be started with this keybind if RustCord recognizes the game you are currently playing (Settings → Experimental → Detect Running Games).",
+            Toggle::ScreenShare => "Toggle to start/stop streaming in your current voice channel. Streams can only be started with this keybind if RustCord recognizes the game you are currently playing (Settings → Registered Games → Detect Running Games).",
             Toggle::StreamerMode => "Toggle to enable/disable Streamer Mode.",
             Toggle::Camera => "Toggle your camera's on while in a voice channel.",
             Toggle::VoiceMode => "Toggle to switch between Push To Talk and Voice Activity mode.",

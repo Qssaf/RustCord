@@ -344,9 +344,20 @@ impl RustCord {
 
     /// The answer to a create / join: open the server, or say why not.
     pub fn add_server_done(&mut self, request: AddServerRequest, result: Result<Id, String>, captcha: Option<crate::captcha_view::Challenge>, code: Option<u64>) {
-        let stopped = code == Some(crate::invites::UNKNOWN_MESSAGE) && !matches!(request, AddServerRequest::Create(_));
+        let creates = matches!(request, AddServerRequest::Create(_) | AddServerRequest::FromTemplate { .. });
+        let stopped = code == Some(crate::invites::UNKNOWN_MESSAGE) && !creates;
         if stopped {
             self.invites.stopped_at = Some(std::time::Instant::now());
+        }
+        if captcha.is_none() && !creates {
+            self.did_risky(super::lock_window::Risky::Join);
+        }
+        if let (Ok(guild), None) = (&result, &captcha) {
+            match &request {
+                AddServerRequest::Join { code, .. } => self.joined_server(code, *guild),
+                AddServerRequest::Accept { key, .. } => self.joined_server(key, *guild),
+                AddServerRequest::Create(_) | AddServerRequest::FromTemplate { .. } => {}
+            }
         }
         if let (AddServerRequest::Accept { key, .. }, None) = (&request, &captcha) {
             // From an invite card or the invite window.
@@ -356,7 +367,7 @@ impl RustCord {
         }
         match (result, captcha) {
             (Ok(guild), _) => {
-                log::info!("add server: {} {guild}", if matches!(request, AddServerRequest::Create(_) | AddServerRequest::FromTemplate { .. }) { "created" } else { "joined" });
+                log::info!("add server: {} {guild}", if creates { "created" } else { "joined" });
                 self.add_server = None;
                 self.gate.joined = Some(guild);
                 if self.store.guilds.contains_key(&guild) {
@@ -370,7 +381,7 @@ impl RustCord {
                 self.captcha = Some(crate::app::CaptchaPrompt {
                     msg: Default::default(),
                     friend: None,
-                    friend_stranger: false,
+                    friend_request: Default::default(),
                     friend_name: None,
                     server: Some(request),
                     profile_save: false,
@@ -475,7 +486,9 @@ impl RustCord {
                 Some(code) => {
                     st.busy = true;
                     st.error = None;
+                    self.joining_server(&code);
                     let request = AddServerRequest::Join { code, input: st.invite.trim().to_string(), session: self.gateway_session.clone() };
+                    self.risky = Some((std::time::Instant::now(), super::lock_window::Risky::Join));
                     self.backend.send(Command::AddServer { request, captcha: None });
                 }
                 None => st.error = Some("The invite is invalid or has expired.".into()),

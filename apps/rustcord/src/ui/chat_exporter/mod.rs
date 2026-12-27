@@ -390,7 +390,7 @@ impl RustCord {
     }
 
     /// The dialog and stacked progress cards (called every frame).
-    pub fn chat_export_ui(&mut self, ctx: &egui::Context) {
+    pub fn chat_exporter_ui(&mut self, ctx: &egui::Context) {
         self.export_dialog_ui(ctx);
         self.export_jobs_ui(ctx);
     }

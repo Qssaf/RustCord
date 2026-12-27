@@ -121,13 +121,14 @@ impl Mixer {
         let mut output = [0.0; 960];
         let mut active = false;
         let mut heard = false;
+        let limit = crate::volume_limit();
         for speaker in &mut self.speakers {
             let gain = f32::from(
                 volumes
                     .iter()
                     .take(64)
                     .find(|(user, _)| *user == speaker.user)
-                    .map_or(100, |(_, percent)| (*percent).min(crate::MAX_PERCENT)),
+                    .map_or(100, |(_, percent)| (*percent).min(limit)),
             ) / if ducking && !priority.contains(&speaker.user) { 1000.0 } else { 100.0 };
             let mut energy = 0.0;
             let mut filled = 0;
@@ -192,10 +193,9 @@ impl Mixer {
             }
             speaker.activity = crate::activity::hold(energy, speaker.activity);
         }
-        // Many people talking at once are hard-limited, not compressed.
-        output
-            .iter_mut()
-            .for_each(|sample| *sample = sample.clamp(-1.0, 1.0));
+        if limit == 200 {
+            output.iter_mut().for_each(|sample| *sample = sample.clamp(-1.0, 1.0));
+        }
         (active.then_some(output), heard)
     }
 }
@@ -285,9 +285,9 @@ mod tests {
                 (vec![(1, 200), (2, 0)], [0, 0], 0.2),
                 (vec![(1, 0), (2, 0)], [0, 0], 0.0),
                 (vec![(99, 0)], [0, 0], 0.3),
-                (vec![(1, 500)], [0, 0], 0.7),
-                // (No louder than ten times, nor than sound can be.)
-                (vec![(1, u16::MAX), (2, 0)], [0, 0], 1.0),
+                // (No louder than the limit, 200% until VolumeBooster raises it.)
+                (vec![(1, 500)], [0, 0], 0.4),
+                (vec![(1, u16::MAX), (2, 0)], [0, 0], 0.2),
                 (vec![], [0, 1], 0.12),
                 (vec![(1, 50), (2, 200)], [2, 0], 0.405),
                 (vec![], [1, 2], 0.3),

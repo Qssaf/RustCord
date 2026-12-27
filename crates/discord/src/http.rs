@@ -620,8 +620,9 @@ pub fn set_account_locale(locale: &str) {
 
 /// `X-Context-Properties`: Discord's client sends `{"location": …}` (as
 /// base64 JSON) with every friend request it accepts, sends, declines or
-/// removes, naming the part of the app the click came from. Relationship
-/// writes without it look like a script to Discord's anti-spam.
+/// removes, and with every block, ignore and their undoing, naming the part
+/// of the app the click came from. Relationship writes without it look like a
+/// script to Discord's anti-spam.
 pub fn context_header(location: &str) -> (&'static str, String) {
     context_of(Some(location))
 }
@@ -763,6 +764,34 @@ fn profile_path(user: Id, guild: Option<Id>, view: ProfileView, of: ProfileOf) -
     };
     let guild = guild.map(|g| format!("&guild_id={g}")).unwrap_or_default();
     format!("/users/{user}/profile?{kind}with_mutual_guilds={guilds}&with_mutual_friends={friends}&with_mutual_friends_count={count}{guild}")
+}
+
+/// A friend request by user id (`PUT /users/@me/relationships/{id}`): what
+/// Discord's client puts in its body. The same request sent again with a
+/// solved captcha has the same body.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FriendRequest {
+    /// Someone Discord suggested (Friends → Suggestions).
+    pub suggested: bool,
+    /// You've confirmed accepting a request from someone you share no friends
+    /// or small servers with (Discord's "Accept friend request?").
+    pub stranger: bool,
+    /// It answers their request. (Web then says whether you've confirmed it,
+    /// and leaves that out for someone new.)
+    pub accept: bool,
+}
+
+impl FriendRequest {
+    fn body(self) -> Value {
+        let mut body = serde_json::Map::new();
+        if self.suggested {
+            body.insert("from_friend_suggestion".into(), true.into());
+        }
+        if self.accept || self.stranger {
+            body.insert("confirm_stranger_request".into(), self.stranger.into());
+        }
+        Value::Object(body)
+    }
 }
 
 /// A captcha the person solved goes back the way Discord's client sends it:
@@ -1110,6 +1139,19 @@ impl PageAnswer {
             locale: v["user_settings"]["locale"].as_str().map(String::from),
             required_actions: names.filter(|a| a.len() <= 48 && a.bytes().all(|b| b.is_ascii_uppercase() || b == b'_')).map(String::from).collect(),
         })
+    }
+
+    /// Whether this refuses a sign-in until the account's password is
+    /// changed: the login form's error is then
+    /// `ACCOUNT_COMPROMISED_RESET_PASSWORD` rather than `INVALID_LOGIN`.
+    pub fn wants_new_password(&self, url: &str) -> bool {
+        if !sign_in_route(url) || !(400..500).contains(&self.status) || self.base64 {
+            return false;
+        }
+        let Some(v) = browser_json(&self.body) else { return false };
+        let fields = v["errors"].as_object().into_iter().flat_map(|e| e.values());
+        let mut errors = fields.flat_map(|f| f["_errors"].as_array().into_iter().flatten());
+        errors.any(|e| e["code"] == "ACCOUNT_COMPROMISED_RESET_PASSWORD")
     }
 
     /// The answer as the page may have it, when [`PageAnswer::login`] found
@@ -2238,26 +2280,20 @@ impl Http {
     /// Accept a friend request (or send one) by user id. `location`: where in
     /// the client it was clicked, as Discord's own client names it ("Friends",
     /// "User Profile", "DM Channel", "Context Menu"); see [`context_header`].
-    pub async fn add_friend(&self, user: Id, location: &str) -> Result<()> {
-        self.add_friend_with(user, None, None, location).await
-    }
-
-    /// `add_friend`, with the answer to a captcha Discord demanded for it.
-    /// `accept`: it answers their request, and whether you've confirmed that
-    /// for someone you share no friends or small servers with (Discord's
-    /// "Accept friend request?").
-    pub async fn add_friend_with(&self, user: Id, captcha: Option<&crate::model::CaptchaAnswer>, accept: Option<bool>, location: &str) -> Result<()> {
+    /// `captcha`: the answer to one Discord demanded for this same request.
+    pub async fn add_friend(&self, user: Id, request: FriendRequest, captcha: Option<&crate::model::CaptchaAnswer>, location: &str) -> Result<()> {
         let mut extra = vec![context_header(location)];
         extra.extend(captcha_headers(captcha));
-        let body = accept.map_or_else(|| json!({}), |confirmed| json!({ "confirm_stranger_request": confirmed }));
-        self.request_with(Method::PUT, &format!("/users/@me/relationships/{user}"), Some(body), &extra).await?;
+        self.request_with(Method::PUT, &format!("/users/@me/relationships/{user}"), Some(request.body()), &extra).await?;
         Ok(())
     }
 
-    /// Send a friend request to someone from Friends → Suggestions, marked
-    /// as such like Discord's client does.
-    pub async fn add_suggested_friend(&self, user: Id, location: &str) -> Result<()> {
-        self.request_with(Method::PUT, &format!("/users/@me/relationships/{user}"), Some(json!({ "from_friend_suggestion": true })), &[context_header(location)]).await?;
+    /// Block someone, or unblock them. `location`: as in [`Http::add_friend`],
+    /// where web names one.
+    pub async fn set_blocked(&self, user: Id, on: bool, location: Option<&str>) -> Result<()> {
+        let (method, body) = if on { (Method::PUT, Some(json!({ "type": 2 }))) } else { (Method::DELETE, None) };
+        let context: Vec<_> = location.map(context_header).into_iter().collect();
+        self.request_with(method, &format!("/users/@me/relationships/{user}"), body, &context).await?;
         Ok(())
     }
 
@@ -3130,6 +3166,38 @@ mod tests {
         );
         assert_eq!(invite_lookup_path("../users/@me", None, None, None), None);
         assert_eq!(invite_lookup_path("", None, None, None), None);
+        assert_eq!(gift_code("Ab3dEf"), Some("Ab3dEf"));
+        assert_eq!((gift_code("../../users/@me"), gift_code("")), (None, None));
+    }
+
+    /// What web's client sends with a click on a person: where it was, and for
+    /// a friend request the marks it carries, the same again after a captcha.
+    #[test]
+    fn clicks_on_people_say_where_they_were() {
+        use base64::Engine;
+        let read = |header: (&str, String)| {
+            assert_eq!(header.0, "X-Context-Properties");
+            String::from_utf8(base64::engine::general_purpose::STANDARD.decode(header.1).unwrap()).unwrap()
+        };
+        assert_eq!(read(context_header("ContextMenu")), r#"{"location":"ContextMenu"}"#);
+        assert_eq!(context_of(None).1, "e30=");
+        assert_eq!(FriendRequest::default().body(), json!({}));
+        assert_eq!(FriendRequest { suggested: true, ..Default::default() }.body(), json!({ "from_friend_suggestion": true }));
+        assert_eq!(FriendRequest { accept: true, ..Default::default() }.body(), json!({ "confirm_stranger_request": false }));
+        assert_eq!(FriendRequest { accept: true, stranger: true, ..Default::default() }.body(), json!({ "confirm_stranger_request": true }));
+    }
+
+    #[test]
+    fn a_locked_account_is_told_from_a_wrong_password() {
+        let answer = |status: u16, body: &str| PageAnswer { status, status_text: String::new(), headers: vec![], body: body.into(), base64: false };
+        let login = "https://discord.com/api/v9/auth/login";
+        let refused = |code: &str| format!(r#"{{"code":50035,"message":"Invalid Form Body","errors":{{"login":{{"_errors":[{{"code":"{code}","message":"x"}}]}}}}}}"#);
+        assert!(answer(400, &refused("ACCOUNT_COMPROMISED_RESET_PASSWORD")).wants_new_password(login));
+        assert!(!answer(400, &refused("INVALID_LOGIN")).wants_new_password(login));
+        // Only a sign-in's refusal says so.
+        assert!(!answer(400, &refused("ACCOUNT_COMPROMISED_RESET_PASSWORD")).wants_new_password("https://discord.com/api/v9/experiments"));
+        assert!(!answer(200, &refused("ACCOUNT_COMPROMISED_RESET_PASSWORD")).wants_new_password(login));
+        assert!(!answer(503, "<html>").wants_new_password(login));
     }
 
     #[test]

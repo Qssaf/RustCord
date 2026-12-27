@@ -98,7 +98,7 @@ pub(super) fn open_category_menu(ctx: &egui::Context, index: usize, at: egui::Po
 /// The DM menu's Pin DMs submenu (Vencord: categories or Add Category, then Unpin, and Move Up/Down in Custom order).
 pub(super) fn pin_menu(pins: &Pins, channel: Id) -> Row<DmAction> {
     let mut rows = Vec::new();
-    match pins.categories.iter().position(|c| c.channels.contains(&channel)) {
+    match pins.category_of(channel) {
         None => {
             rows.push(item(None, crate::i18n::tr("Add Category"), DmAction::PinNew));
             if !pins.categories.is_empty() {
@@ -125,7 +125,7 @@ pub(super) fn pin_menu(pins: &Pins, channel: Id) -> Row<DmAction> {
 
 /// Draw a category heading (Discord header spacing); click toggles collapse.
 pub(super) fn header(ui: &mut Ui, id_salt: impl std::hash::Hash, rect: Rect, label: &str, color: Color32, collapsed: bool) -> Response {
-    let resp = ui.interact(rect, ui.id().with(("pin_header", id_salt)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+    let resp = ui.interact(rect, ui.id().with(("pin_header", id_salt)), Sense::click_and_drag()).on_hover_cursor(CursorIcon::PointingHand);
     super::a11y(&resp, egui::WidgetType::Button, label);
     let font = medium(14.0);
     let mut job = egui::text::LayoutJob::single_section(label.to_string(), egui::TextFormat { font_id: font, color, ..Default::default() });
@@ -182,6 +182,64 @@ impl RustCord {
                 self.rencord.set_setting(i, CATEGORIES, value);
             }
             Err(e) => log::warn!("PinDMs: couldn't encode categories: {e}"),
+        }
+    }
+
+    /// A category or DM being dragged over the list: its name at the pointer,
+    /// where it would go, and the move once it's let go. `rows` as drawn.
+    pub(super) fn dm_drop(&mut self, ui: &Ui, t: &crate::style::Theme, mut pins: Pins, rows: &[(DmRow, Rect)]) {
+        let Some(source) = egui::DragAndDrop::payload::<DmRow>(ui.ctx()) else { return };
+        let Some(pos) = ui.input(|i| i.pointer.interact_pos()) else { return };
+        let label = match *source {
+            DmRow::Category(i) => pins.categories.get(i).map(|c| c.name.clone()),
+            DmRow::Channel(id) => self.store.channels.get(&id).map(|c| self.store.label(c).to_string()),
+            DmRow::Direct => None,
+        };
+        let Some(label) = label else { return };
+        let layer = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, ui.id().with("dm_drag")));
+        super::sidebar::drag_label(&layer, t, pos, label);
+        ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+        if !ui.clip_rect().contains(pos) {
+            return;
+        }
+        super::sidebar::drag_scroll(ui, pos);
+        let Some((at, &(target, r))) = rows.iter().enumerate().find(|(_, (_, r))| r.contains(pos)) else { return };
+        let after = pos.y > r.center().y;
+        let (dest, y) = match *source {
+            // (Always between whole categories, over a DM too.)
+            DmRow::Category(_) => {
+                let skip = at + usize::from(after && matches!(target, DmRow::Category(_)));
+                let Some(&(next, rect)) = rows.iter().skip(skip).find(|(row, _)| !matches!(row, DmRow::Channel(_))) else { return };
+                (next, rect.top())
+            }
+            DmRow::Channel(id) => {
+                let into = match target {
+                    DmRow::Category(i) => Some(i),
+                    DmRow::Channel(other) => pins.category_of(other),
+                    DmRow::Direct => None,
+                };
+                // (Within one, only your own order has places to move to.)
+                let ordered = pins.custom && into.is_some();
+                if target == *source || (!ordered && into == pins.category_of(id)) {
+                    return;
+                }
+                if ordered && matches!(target, DmRow::Channel(_)) {
+                    (target, if after { r.bottom() } else { r.top() })
+                } else {
+                    let header = into.map_or(DmRow::Direct, DmRow::Category);
+                    let Some((_, rect)) = rows.iter().find(|(row, _)| *row == header) else { return };
+                    (header, rect.bottom())
+                }
+            }
+            DmRow::Direct => return,
+        };
+        if ui.clip_rect().contains(pos2(pos.x, y)) {
+            layer.line_segment([pos2(r.left() + 8.0, y), pos2(r.right() - 8.0, y)], Stroke::new(2.0_f32, t.accent));
+        } else {
+            layer.rect_stroke(r.shrink(2.0), 6.0, Stroke::new(2.0_f32, t.accent));
+        }
+        if ui.input(|i| i.pointer.primary_released()) && pins.drop_row(*source, dest, after) {
+            self.save_dm_pins(pins);
         }
     }
 
