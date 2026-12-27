@@ -301,6 +301,7 @@ impl RustCord {
             || self.compose.launcher.is_some()
             || self.profile.is_some()
             || self.full_profile.is_some()
+            || self.profile_reply.is_some()
             || self.viewer.is_some()
             || self.inbox.is_some()
             || self.pins.is_some()

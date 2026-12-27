@@ -1634,7 +1634,7 @@ pub(super) fn dialog(ctx: &egui::Context, t: &Theme, title: &str, subtitle: Opti
 
 /// [`dialog`] over whatever is open, another dialog included.
 pub(super) fn dialog_over(ctx: &egui::Context, t: &Theme, id: &str, title: &str, subtitle: Option<&str>, width: f32, body: impl FnOnce(&mut Ui)) -> bool {
-    let off = crate::style::backdrop(ctx, (id, "dim"), Order::Tooltip, 150).clicked();
+    let off = crate::style::backdrop_under(ctx, (id, "dim"), Order::Tooltip, 150, id).clicked();
     dialog_card(ctx, t, id, title, subtitle, width, body).0 || off
 }
 
@@ -1793,6 +1793,37 @@ mod tests {
         keys.sort();
         keys.dedup();
         assert_eq!(keys.len(), SETTINGS_PAGES.len());
+    }
+
+    /// egui keeps the order of layers that were on screen before: a dim that
+    /// was pressed once lay over its card from the next opening on.
+    #[test]
+    fn a_dialog_closed_by_a_click_beside_it_is_not_under_its_dim_the_next_time() {
+        use egui::{Event, PointerButton, RawInput};
+        let ctx = egui::Context::default();
+        crate::style::install_fonts(&ctx);
+        let t = Theme::default();
+        let (screen, beside) = (Rect::from_min_size(Pos2::ZERO, vec2(900.0, 700.0)), pos2(8.0, 8.0));
+        let frame = |events: Vec<Event>, open: bool| {
+            let mut closed = false;
+            let _ = ctx.run(RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ctx| {
+                if open {
+                    closed = dialog_over(ctx, &t, "test", "Report Message", None, 392.0, |ui| { ui.allocate_space(vec2(100.0, 100.0)); });
+                }
+            });
+            closed
+        };
+        let press = |pressed| Event::PointerButton { pos: beside, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+        let card = egui::LayerId::new(Order::Tooltip, egui::Id::new("test"));
+        for time in 0..3 {
+            frame(vec![], true);
+            frame(vec![], true);
+            assert_eq!(ctx.layer_id_at(screen.center()), Some(card), "opened for the {time}. time");
+            frame(vec![Event::PointerMoved(beside)], true);
+            frame(vec![press(true)], true);
+            assert!(frame(vec![press(false)], true), "a click beside it closes it");
+            frame(vec![], false);
+        }
     }
 
     #[test]

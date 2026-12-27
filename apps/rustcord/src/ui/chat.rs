@@ -36,6 +36,31 @@ fn welcome_apps_tag(g: Id) -> String {
     format!("welcome:apps:{g}")
 }
 
+/// Where in a message someone is clicked.
+#[derive(Clone, Copy, Debug, Hash, PartialEq)]
+pub(super) enum Spot {
+    Avatar,
+    Name,
+    /// The name in the reply preview.
+    Replied,
+    /// Who used the command it answers.
+    Commander,
+    /// In a system message's text.
+    Notice,
+}
+
+/// A click on someone in message `m`: their profile card, or, with Shift on
+/// a name over a message, a mention of them in the message box.
+pub(super) fn person_click(resp: &Response, m: &Message, user: &User, guild: Option<Id>, spot: Spot) -> UiAction {
+    let webhook = m.webhook_id.is_some() && user.id == m.author.id;
+    if matches!(spot, Spot::Name | Spot::Replied | Spot::Commander) && !webhook && resp.ctx.input(|i| i.modifiers.shift) {
+        return UiAction::Mention(user.id);
+    }
+    let at = resp.interact_pointer_pos().unwrap_or(resp.rect.right_top());
+    let from = crate::features::Opener { id: egui::Id::new((m.id.0, user.id.0, spot)), rect: resp.rect };
+    UiAction::OpenProfile { user: Box::new(user.clone()), guild, pos: at + vec2(12.0, -40.0), from }
+}
+
 pub enum UiAction {
     /// A time clicked in a message's edit box.
     EditTimestamp(Box<super::timestamp_editor::StampDraft>),
@@ -96,7 +121,9 @@ pub enum UiAction {
     /// Hide the Translate plugin's translation of a message.
     DismissTranslation(Id),
     OpenPicker { channel: Id, msg: Id, pos: Pos2 },
-    OpenProfile { user: Box<User>, guild: Option<Id>, pos: Pos2 },
+    OpenProfile { user: Box<User>, guild: Option<Id>, pos: Pos2, from: crate::features::Opener },
+    /// Shift and a click on a name.
+    Mention(Id),
     /// The full profile, opened on one of its tabs (`profile::TAB_*`).
     OpenFullProfile { user: Box<User>, tab: u8 },
     /// A server message's author was right-clicked: the member menu.
@@ -1700,6 +1727,8 @@ impl RustCord {
         let search_id = egui::Id::new("chat_search_input");
         let mut search_bar: Option<(Rect, Option<usize>)> = None;
         let mut open_notify: Option<Rect> = None;
+        // (Shift and a click on the bell.)
+        let mut mute: Option<Option<i64>> = None;
         let mut show_setup: Option<bool> = None;
         let mut edit_group = false;
         let mut title_menu: Option<egui::Pos2> = None;
@@ -1944,7 +1973,9 @@ impl RustCord {
                                 let kind = super::voice_menu::VoiceMenuKind::Notify(ch);
                                 let muted = if channel_kind::is_thread(channel.kind) { self.store.thread_muted(ch) } else { self.store.muted_channels.contains(&ch) };
                                 let r = header_icon(ui, &t, if muted { icon::BELL_SLASH } else { icon::BELL }, self.voice_menu_open(kind), crate::i18n::tr("Notification Settings"));
-                                if r.clicked() {
+                                if r.clicked() && ui.input(|i| i.modifiers.shift) {
+                                    mute = Some((!muted).then_some(-1));
+                                } else if r.clicked() {
                                     open_notify = Some(r.rect);
                                 }
                             }
@@ -1976,6 +2007,9 @@ impl RustCord {
         }
         if let Some(rect) = open_notify {
             self.toggle_voice_menu(super::voice_menu::VoiceMenuKind::Notify(ch), rect);
+        }
+        if let Some(secs) = mute {
+            self.mute_channel(ch, secs);
         }
         if let Some(show) = show_setup {
             self.forum_setup_show(ch, show);
@@ -2009,6 +2043,8 @@ impl RustCord {
         }
         if start_call {
             self.start_dm_call(ch);
+            // (With Shift nobody is rung, as in Discord.)
+            self.call_silent = self.ctx.input(|i| i.modifiers.shift);
         }
         if let Some(at) = open_threads {
             if self.threads_popout.take().is_none() {
@@ -2155,11 +2191,12 @@ impl RustCord {
 
     /// Opens a thread as Discord does (web module 747926): with "Open threads
     /// in split view" on (its default), beside its channel, which opens
-    /// first if it isn't the open one; with it off, in the chat's place.
+    /// first if it isn't the open one; with it off, or Shift held, in the
+    /// chat's place.
     pub(crate) fn open_thread(&mut self, id: Id) {
         let Some(c) = self.store.channels.get(&id) else { return };
         self.current_guild = c.guild_id;
-        let split = self.account_proto.bool(&[6, 3]).unwrap_or(true);
+        let split = self.account_proto.bool(&[6, 3]).unwrap_or(true) && !self.ctx.input(|i| i.modifiers.shift);
         match c.parent_id.filter(|p| split && self.store.channels.contains_key(p)) {
             Some(parent) => {
                 self.select_channel(Some(parent));
@@ -2599,14 +2636,8 @@ impl RustCord {
             UiAction::OpenPicker { channel, msg, pos } => self.open_emoji_picker(PickerTarget::React { channel, msg }, pos),
             UiAction::MemberMenu { guild, user, pos } => self.open_member_menu(guild, *user, pos),
             UiAction::PersonMenu { channel, user, pos } => self.open_person_menu(channel, *user, pos),
-            UiAction::OpenProfile { user, guild, pos } => {
-                // Clicking the same person again closes it, like Discord.
-                if self.profile.as_ref().is_some_and(|p| p.user.id == user.id) {
-                    self.profile = None;
-                } else {
-                    self.open_profile(*user, guild, pos);
-                }
-            }
+            UiAction::OpenProfile { user, guild, pos, from } => self.toggle_profile(*user, guild, pos, Some(from)),
+            UiAction::Mention(user) => self.mention_in_chat(user),
             UiAction::OpenFullProfile { user, tab } => self.open_full_profile_on(*user, None, tab),
             UiAction::View(v) => self.viewer = Some(v.into()),
             UiAction::FavoriteGif { gif, add } => self.favorite_gif(gif, add),
@@ -5067,7 +5098,7 @@ impl RustCord {
             let line = (text_px() * 1.375).round();
             let (time, _) = ui.allocate_exact_size(vec2(54.0, line), Sense::hover());
             ui.painter().text(time.right_center(), Align2::RIGHT_CENTER, super::short_time(&m.timestamp), FontId::proportional(11.0), t.text_muted);
-            let open_profile = |resp: &Response, actions: &mut Vec<UiAction>| {
+            let open_profile = |resp: &Response, spot: Spot, actions: &mut Vec<UiAction>| {
                 if m.kind == 24 {
                     return;
                 }
@@ -5075,8 +5106,7 @@ impl RustCord {
                     self.profiles_wanted.borrow_mut().push((m.author.id, self.guild_of(m)));
                 }
                 if resp.clicked() {
-                    let at = resp.interact_pointer_pos().unwrap_or(resp.rect.right_top());
-                    actions.push(UiAction::OpenProfile { user: Box::new(m.author.clone()), guild: self.guild_of(m), pos: at + vec2(12.0, -40.0) });
+                    actions.push(person_click(resp, m, &m.author, self.guild_of(m), spot));
                 }
                 self.author_menu(m, self.guild_of(m), resp, actions);
             };
@@ -5087,7 +5117,7 @@ impl RustCord {
                 if super::COMPACT_AVATARS.load(std::sync::atomic::Ordering::Relaxed) {
                     let (rect, resp) = ui.allocate_exact_size(vec2(16.0, line), Sense::click());
                     paint_avatar(ui, Rect::from_center_size(rect.center(), vec2(16.0, 16.0)), Some(self.author_avatar(m, 32, false)), m.display_name());
-                    open_profile(&resp.on_hover_cursor(CursorIcon::PointingHand), actions);
+                    open_profile(&resp.on_hover_cursor(CursorIcon::PointingHand), Spot::Avatar, actions);
                 }
                 self.timed_out_icon(ui, m);
                 let name_font = self.author_font(m, crate::style::medium(text_px()));
@@ -5099,7 +5129,7 @@ impl RustCord {
                     })
                     .inner
                     .on_hover_cursor(CursorIcon::PointingHand);
-                open_profile(&name, actions);
+                open_profile(&name, Spot::Name, actions);
                 if let Some(also) = also {
                     // (Cut short like the name, or left out where there's no room.)
                     let room = compact_name_room(ui.available_width());
@@ -5309,8 +5339,7 @@ impl RustCord {
                         let name = super::role_style::label(ui, label, Some(false), gradient, gradient.is_some() && message_hovered(ui, m.id))
                             .on_hover_cursor(CursorIcon::PointingHand);
                         if name.clicked() {
-                            let at = name.interact_pointer_pos().unwrap_or(name.rect.right_top());
-                            actions.push(UiAction::OpenProfile { user: Box::new(r.author.clone()), guild: self.guild_of(m), pos: at + vec2(12.0, -40.0) });
+                            actions.push(person_click(&name, m, &r.author, self.guild_of(m), Spot::Replied));
                         }
                         if let Some((tag, badge)) = r.author.server_tag() {
                             if let (Some(pos), Some(guild)) = (self.tag_chip(ui, &tag, badge), r.author.server_tag_guild()) {
@@ -5388,8 +5417,7 @@ impl RustCord {
                             let label = Label::new(RichText::new(&shown).font(crate::style::medium(14.0)).color(name_color.gamma_multiply(0.64))).selectable(false).sense(Sense::click());
                             let r = ui.add(label).on_hover_cursor(CursorIcon::PointingHand);
                             if r.clicked() {
-                                let at = r.interact_pointer_pos().unwrap_or(r.rect.right_top());
-                                actions.push(UiAction::OpenProfile { user: Box::new(user.clone()), guild, pos: at + vec2(12.0, -40.0) });
+                                actions.push(person_click(&r, m, user, guild, Spot::Commander));
                             }
                         }
                         Ok(_) => {
@@ -5424,7 +5452,7 @@ impl RustCord {
         let (mut avatar, mut spine_x, mut thread_card) = (None, None, None);
         super::within_width(ui, |ui| ui.horizontal_top(|ui| {
             ui.add_space(16.0);
-            let open_profile = |resp: &Response, actions: &mut Vec<UiAction>| {
+            let open_profile = |resp: &Response, spot: Spot, actions: &mut Vec<UiAction>| {
                 // AutoMod alerts come from Discord's system "user": no profile.
                 if m.kind == 24 {
                     return;
@@ -5434,8 +5462,7 @@ impl RustCord {
                     self.profiles_wanted.borrow_mut().push((m.author.id, self.guild_of(m)));
                 }
                 if resp.clicked() {
-                    let at = resp.interact_pointer_pos().unwrap_or(resp.rect.right_top());
-                    actions.push(UiAction::OpenProfile { user: Box::new(m.author.clone()), guild: self.guild_of(m), pos: at + vec2(12.0, -40.0) });
+                    actions.push(person_click(resp, m, &m.author, self.guild_of(m), spot));
                 }
                 self.author_menu(m, self.guild_of(m), resp, actions);
             };
@@ -5464,7 +5491,7 @@ impl RustCord {
                 if let Some(deco) = self.author_decoration(m, playing) {
                     egui::Image::new(deco).paint_at(&dimmed, rect.expand(rect.width() * 0.1));
                 }
-                open_profile(&resp.on_hover_cursor(CursorIcon::PointingHand), actions);
+                open_profile(&resp.on_hover_cursor(CursorIcon::PointingHand), Spot::Avatar, actions);
             }
             // Discord's text starts 72 px in: 16 + 40 + 16 (the row's 8 px item
             // spacing is half of that last gap).
@@ -5484,7 +5511,7 @@ impl RustCord {
                         let name = self
                             .name_label(ui, m, Label::new(RichText::new(shown).font(name_font).color(self.name_color(m))).truncate().sense(Sense::click()), None)
                             .on_hover_cursor(CursorIcon::PointingHand);
-                        open_profile(&name, actions);
+                        open_profile(&name, Spot::Name, actions);
                         if let Some(also) = also {
                             ui.label(RichText::new(format!("({also})")).size(text_px() * 0.85).color(self.theme.text_muted));
                         }
@@ -6760,14 +6787,18 @@ impl RustCord {
                         let user = m.mentions.iter().find(|u| u.id == *user_id).or_else(|| self.store.users.get(user_id));
                         // Discord opens the profile beside the mention itself.
                         if let (true, Some(user)) = (chip.clicked(), user) {
-                            actions.push(UiAction::OpenProfile { user: Box::new(user.clone()), guild: self.guild_of(m), pos: chip.rect.right_top() + vec2(8.0, 0.0) });
+                            let from = crate::features::Opener { id: egui::Id::new((m.id.0, "mention", chip.id)), rect: chip.rect };
+                            actions.push(UiAction::OpenProfile { user: Box::new(user.clone()), guild: self.guild_of(m), pos: chip.rect.right_top() + vec2(8.0, 0.0), from });
                         }
                     }
                     Inline::ChannelLink { guild, channel, message, url } => match self.link_pieces(m, *guild, *channel, *message) {
                         Some(pieces) => {
                             let r = link_chip(ui, t, &pieces, size).on_hover_text(url);
                             whole(ui, r.rect, url.to_string());
-                            if r.clicked() {
+                            // (To a channel, not to a message in it.)
+                            let plain = message.is_none() && self.store.channels.contains_key(channel);
+                            let in_tab = plain && super::tab_bar::tab_click(&r, &self.tab_ui.wanted, super::tab_bar::Wanted::Channel(*channel));
+                            if r.clicked() && !in_tab {
                                 super::leaving::open_message_link(ui.ctx(), url, Some(m.id).filter(|id| id.0 != 0));
                             }
                         }
@@ -6789,7 +6820,8 @@ impl RustCord {
                         let copied = format!("#{name}");
                         let chip = mention_chip_with(ui, t, Some(glyph), name, size, None, known.is_some());
                         whole(ui, chip.rect, copied);
-                        if chip.clicked() {
+                        let in_tab = known.is_some() && super::tab_bar::tab_click(&chip, &self.tab_ui.wanted, super::tab_bar::Wanted::Channel(*channel));
+                        if chip.clicked() && !in_tab {
                             actions.push(UiAction::SelectChannel(*channel));
                         }
                     }
@@ -8383,7 +8415,7 @@ impl RustCord {
                 Choice::CreateThread => self.start_thread_from(&m, "Message"),
                 Choice::CopyText => ctx.copy_text(m.content.clone()),
                 Choice::Reactions => self.open_reactions(c, id, clicked_emoji.as_ref()),
-                Choice::ClearReactions(emoji) => self.message_confirm = Some((c, id, super::reactions::MessageConfirm::Clear(emoji))),
+                Choice::ClearReactions(emoji) => self.ask_clear_reactions(c, id, emoji),
                 Choice::EndPoll => self.message_confirm = Some((c, id, super::reactions::MessageConfirm::EndPoll)),
                 Choice::Pin => self.ask_pin(m.clone(), !m.pinned),
                 Choice::Publish => self.message_confirm = Some((c, id, super::reactions::MessageConfirm::Publish)),
@@ -8549,8 +8581,7 @@ impl RustCord {
                     }
                     if r.clicked() {
                         if let Some(u) = &other {
-                            let at = r.interact_pointer_pos().unwrap_or(r.rect.left_bottom());
-                            actions.push(UiAction::OpenProfile { user: Box::new(u.clone()), guild: None, pos: at + vec2(12.0, -40.0) });
+                            actions.push(person_click(&r, m, u, None, Spot::Notice));
                         }
                     }
                     match (mine, note.is_empty()) {
@@ -9130,4 +9161,57 @@ fn paint_typing_row(p: &egui::Painter, ctx: &egui::Context, avatars: bool, y: f3
     let g = p.layout_no_wrap(row.name.clone(), bold_font(12.0), row.color);
     p.galley(pos2(*x, y - g.size().y / 2.0), g.clone(), row.color);
     *x += g.size().x;
+}
+
+#[cfg(test)]
+mod person_click_tests {
+    use super::*;
+    use egui::{Event, Modifiers, PointerButton, RawInput};
+
+    /// What a click on someone does, with `modifiers` held.
+    fn click(m: &Message, user: &User, spot: Spot, modifiers: Modifiers) -> UiAction {
+        let ctx = egui::Context::default();
+        let at = pos2(10.0, 10.0);
+        let press = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers };
+        let mut done = None;
+        for events in [vec![], vec![Event::PointerMoved(at)], vec![press(true)], vec![press(false)]] {
+            let _ = ctx.run(RawInput { events, modifiers, ..Default::default() }, |ctx| {
+                egui::Area::new(egui::Id::new("name")).fixed_pos(pos2(0.0, 0.0)).show(ctx, |ui| {
+                    let (_, resp) = ui.allocate_exact_size(vec2(60.0, 20.0), Sense::click());
+                    if resp.clicked() {
+                        done = Some(person_click(&resp, m, user, None, spot));
+                    }
+                });
+            });
+        }
+        done.expect("a click")
+    }
+
+    #[test]
+    fn shift_and_a_click_on_a_name_mentions_them() {
+        let author = User { id: Id(7), ..Default::default() };
+        let m = Message { id: Id(1), author: author.clone(), ..Default::default() };
+        for spot in [Spot::Name, Spot::Replied, Spot::Commander] {
+            assert!(matches!(click(&m, &author, spot, Modifiers::SHIFT), UiAction::Mention(Id(7))), "{spot:?}");
+            assert!(matches!(click(&m, &author, spot, Modifiers::NONE), UiAction::OpenProfile { .. }), "{spot:?}");
+        }
+        // Discord's avatars open the card either way, and a webhook is nobody to mention.
+        assert!(matches!(click(&m, &author, Spot::Avatar, Modifiers::SHIFT), UiAction::OpenProfile { .. }));
+        let hook = Message { webhook_id: Some(Id(9)), ..m };
+        assert!(matches!(click(&hook, &author, Spot::Name, Modifiers::SHIFT), UiAction::OpenProfile { .. }));
+    }
+
+    /// The same name in the same message is the same place, wherever the chat
+    /// has scrolled to meanwhile; another message's isn't.
+    #[test]
+    fn a_card_knows_what_opened_it() {
+        let author = User { id: Id(7), ..Default::default() };
+        let from = |msg: u64, spot| match click(&Message { id: Id(msg), author: author.clone(), ..Default::default() }, &author, spot, Modifiers::NONE) {
+            UiAction::OpenProfile { from, .. } => from,
+            _ => unreachable!(),
+        };
+        assert_eq!(from(1, Spot::Name).id, from(1, Spot::Name).id);
+        assert_ne!(from(1, Spot::Name).id, from(1, Spot::Avatar).id);
+        assert_ne!(from(1, Spot::Name).id, from(2, Spot::Name).id);
+    }
 }

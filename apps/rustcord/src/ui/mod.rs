@@ -71,6 +71,7 @@ mod image_crop;
 pub(crate) mod image_select;
 pub mod profile_editor;
 pub use settings::mic_meter;
+pub(crate) mod profile_reply;
 mod profile_effect;
 mod profile_frame;
 pub(crate) mod profile_widgets;
@@ -760,6 +761,7 @@ impl RustCord {
         self.forward_ui(ctx);
         self.profile_ui(ctx);
         self.full_profile_ui(ctx);
+        self.profile_reply_ui(ctx);
         self.profile_more_ui(ctx);
         self.recent_activity_menu_ui(ctx);
         self.remove_friend_ui(ctx);

@@ -386,6 +386,10 @@ pub struct RustCord {
     /// A jump waiting for older messages to load: (channel, message, pages tried).
     pub pending_jump: Option<(Id, Id, u8)>,
     pub profile: Option<crate::features::ProfilePopout>,
+    pub profile_reply: Option<crate::ui::profile_reply::ProfileReply>,
+    /// The card a click just closed: in which pass, whose, and where it had
+    /// been opened.
+    pub profile_closed: Option<(u64, Id, crate::features::Opener)>,
     /// The big profile window (avatar clicked in a profile card).
     pub full_profile: Option<crate::features::FullProfile>,
     /// The composer's "+" menu tools, sticker picker and app launcher.
@@ -735,6 +739,8 @@ pub struct RustCord {
     pub last_call_saved: Option<crate::ui::voice_notice::LastCall>,
     /// A call you want to start: waiting for Discord to say whether the DM can be rung.
     pub call_check: Option<Id>,
+    /// The call being started rings nobody.
+    pub call_silent: bool,
     /// Incoming calls you dismissed here (their popup stays away).
     pub dismissed_calls: std::collections::HashSet<Id>,
     pub call_popout: Option<Box<crate::ui::call_popout::CallPopout>>,
@@ -1156,6 +1162,8 @@ impl RustCord {
             new_since: None,
             pending_jump: None,
             profile: None,
+            profile_closed: None,
+            profile_reply: None,
             full_profile: None,
             compose: Default::default(),
             channel_drag: None,
@@ -1330,6 +1338,7 @@ impl RustCord {
             last_call,
             last_call_saved: last_call,
             call_check: None,
+            call_silent: false,
             dismissed_calls: Default::default(),
             call_popout: None,
             voice_ui: crate::voice_call::VoiceUi::load(),
@@ -3107,6 +3116,9 @@ impl RustCord {
                     self.store.channel_info_asked.remove(&g);
                 }
                 self.store.upsert_guild(&d);
+                for p in d["presences"].as_array().into_iter().flatten() {
+                    self.store.presence_update(Id::from_value(&d["id"]), p);
+                }
                 for instance in d["activity_instances"].as_array().into_iter().flatten() {
                     self.store.activity_instance(instance);
                 }
@@ -3258,6 +3270,7 @@ impl RustCord {
                 if let (Some(g), Some(user)) = (Id::from_value(&d["guild_id"]), Id::from_value(&d["user"]["id"])) {
                     self.store.members.remove(&(g, user));
                     self.store.members_requested.remove(&(g, user));
+                    self.store.presences.left(user, g);
                     self.moderation.joins.remove(&(g, user));
                     if let Some(Ok(p)) = self.profiles.get_mut(&(user, Some(g))) {
                         p.guild_member = None;
@@ -3273,7 +3286,7 @@ impl RustCord {
                         }
                     }
                     for p in d["presences"].as_array().into_iter().flatten() {
-                        self.store.presence_update(p);
+                        self.store.presence_update(Some(g), p);
                     }
                     self.mod_members_chunk(g, &d);
                 }
@@ -3491,20 +3504,21 @@ impl RustCord {
             }
             "STREAM_CREATE" | "STREAM_SERVER_UPDATE" | "STREAM_UPDATE" | "STREAM_DELETE" => self.stream_dispatch(name, &d),
             "PRESENCE_UPDATE" => {
-                self.store.presence_update(&d);
+                self.store.presence_update(Id::from_value(&d["guild_id"]), &d);
                 self.thread_roster_member_changed(&d);
             }
+            "PRESENCES_REPLACE" => self.store.presences_replace(&d),
             "READY_SUPPLEMENTAL" => {
-                // Servers' then friends' copies of each presence; the store
-                // keeps the one Discord would show.
+                // (A list per server, in the order of `guilds`.)
                 let mp = &d["merged_presences"];
-                for g in mp["guilds"].as_array().into_iter().flatten() {
-                    for p in g.as_array().into_iter().flatten() {
-                        self.store.presence_update(p);
+                let servers = d["guilds"].as_array().into_iter().flatten().map(|g| Id::from_value(&g["id"]));
+                for (server, list) in servers.zip(mp["guilds"].as_array().into_iter().flatten()).filter(|(s, _)| s.is_some()) {
+                    for p in list.as_array().into_iter().flatten() {
+                        self.store.presence_update(server, p);
                     }
                 }
                 for p in mp["friends"].as_array().into_iter().flatten() {
-                    self.store.presence_update(p);
+                    self.store.presence_update(None, p);
                 }
                 // Servers' voice states come here, not in READY, with the
                 // members they involve (a list per server, in the same order).
@@ -5178,7 +5192,7 @@ impl RustCord {
     }
 
     /// `text` with ":)" as 🙂, while that setting is on (Discord's default).
-    fn convert_emoticons<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
+    pub(crate) fn convert_emoticons<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
         if self.account_allows(discord::settings_proto::follows::CONVERT_EMOTICONS) {
             crate::emoticons::convert(text).into()
         } else {
@@ -5421,6 +5435,21 @@ impl RustCord {
         if let Some(at) = searches.next() {
             ctx.request_repaint_after(at.saturating_duration_since(now));
         }
+    }
+
+    /// Have Discord send the live status of whoever's card is on screen.
+    fn people_tick(&mut self) {
+        let card = self.profile.as_ref().map(|p| (p.guild, p.user.id));
+        let full = self.full_profile.as_ref().map(|p| (p.server, p.user.id));
+        let moderated = self.moderation.view.as_ref().map(|v| (Some(v.guild), v.user.id));
+        let streaming = self.golive_ui.card.map(|c| (self.store.channels.get(&c.channel).and_then(|ch| ch.guild_id), c.streamer));
+        let shown: Vec<(Id, Id)> = [card, full, moderated, streaming]
+            .into_iter()
+            .flatten()
+            .filter_map(|(guild, user)| Some((guild.filter(|g| self.store.guilds.contains_key(g) && !self.store.unavailable_guilds.contains(g))?, user)))
+            .collect();
+        let new = self.subs.people(&shown, Instant::now());
+        self.subscribe(new);
     }
 
     /// Say you're typing once the signal is due (see `typing_signal`), and
@@ -6873,7 +6902,7 @@ fn dev_input(ctx: &egui::Context, raw: &mut egui::RawInput) {
         ("hold", _) => {
             if let Ok(mut held) = HELD.lock() {
                 let ctrl = rest.contains("ctrl") || rest.contains("cmd");
-                *held = egui::Modifiers { ctrl, command: ctrl, shift: rest.contains("shift"), ..Default::default() };
+                *held = egui::Modifiers { ctrl, command: ctrl, shift: rest.contains("shift"), alt: rest.contains("alt"), ..Default::default() };
             }
         }
         // What Ctrl + C arrives as.
@@ -7355,6 +7384,7 @@ impl eframe::App for RustCord {
         }
         self.check_window_frame(ctx);
         self.typing_tick(ctx);
+        self.people_tick();
         self.member_search_tick(ctx);
         self.sync_backdrop(ctx);
         // Games the profile cards drew but RustCord doesn't know yet.

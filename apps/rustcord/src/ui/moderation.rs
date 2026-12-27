@@ -1346,14 +1346,12 @@ impl RustCord {
         }
     }
 
-    /// The menus' "Mention": into the message box of the chat you're looking at.
+    /// The menus' "Mention", and Shift with a click on a name: into the
+    /// message box of the chat you're looking at.
     pub(super) fn mention_in_chat(&mut self, user: Id) {
-        let Some(ch) = self.viewport_channel() else { return };
-        let draft = self.drafts.entry(ch).or_default();
-        if !draft.is_empty() && !draft.ends_with(' ') {
-            draft.push(' ');
-        }
-        draft.push_str(&format!("<@{user}> "));
+        let Some(ch) = self.viewport_channel().filter(|ch| self.store.channels.get(ch).is_none_or(|c| self.store.can_send(c))) else { return };
+        let text = self.mention_text(user, ch);
+        self.insert_word(ch, &text);
         self.compose.focus_composer = true;
     }
 
@@ -1362,7 +1360,7 @@ impl RustCord {
         let uid = user.id;
         let member = format!("/guilds/{g}/members/{uid}");
         match pick {
-            Pick::Profile => self.open_profile(user, Some(g), pos),
+            Pick::Profile => self.show_profile(user, Some(g), pos),
             Pick::Mention => self.mention_in_chat(uid),
             Pick::JoinGame => self.join_or_ask(uid),
             Pick::Message => self.open_dm_with(uid, String::new()),

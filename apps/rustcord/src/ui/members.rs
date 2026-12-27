@@ -95,6 +95,7 @@ impl RustCord {
         let above = if everyone.is_some() { COUNT_LINE } else { 0.0 };
         let height = above + groups.iter().map(|(_, _, shown)| GROUP_HEADING + *shown as f32 * row_height).sum::<f32>() + super::USER_PANEL_SPACE / 2.0;
         let mut open: Option<(User, egui::Pos2)> = None;
+        let mut mention = None;
         // Right-click: the member menu (moderation.rs).
         let mut menu: Option<(User, egui::Pos2)> = None;
         let out = area.show_viewport(ui, |ui, view| {
@@ -122,7 +123,9 @@ impl RustCord {
                         continue;
                     };
                     let resp = self.member_row(ui, rect, gid, m, *id == "offline", crowned == Some(m.user.id), &t);
-                    if resp.clicked() {
+                    if resp.clicked() && ui.input(|i| i.modifiers.shift) {
+                        mention = Some(m.user.id);
+                    } else if resp.clicked() {
                         open = Some((m.user.clone(), rect.left_top()));
                     }
                     if resp.secondary_clicked() {
@@ -137,6 +140,9 @@ impl RustCord {
         self.follow_member_rows(gid, ch, out.state.offset.y - above, out.inner_rect.height());
         if let Some((user, at)) = open {
             self.open_profile(user, Some(gid), self.beside_member_list(at));
+        }
+        if let Some(user) = mention {
+            self.mention_in_chat(user);
         }
         if let Some((user, at)) = menu {
             self.open_member_menu(gid, user, at);
@@ -603,8 +609,10 @@ impl RustCord {
             self.apply_action(a);
         }
         if let Some((c, msg)) = jump {
-            self.pins = None;
+            // (With Shift the list stays open, for the next one.)
+            let list = self.pins.take().filter(|_| ctx.input(|i| i.modifiers.shift));
             self.jump_to(c, msg);
+            self.pins = list;
             return;
         }
         if let Some(m) = unpin {

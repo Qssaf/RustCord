@@ -1887,12 +1887,14 @@ pub fn backdrop(ctx: &egui::Context, id: impl std::hash::Hash, order: egui::Orde
     .inner
 }
 
-/// [`backdrop`] for a window on the same layer order that a click beside it
-/// doesn't close: egui raises what was pressed, and the window stays above.
-pub fn backdrop_under(ctx: &egui::Context, id: impl std::hash::Hash, order: egui::Order, alpha: u8, window: &str) {
-    if backdrop(ctx, id, order, alpha).is_pointer_button_down_on() {
+/// [`backdrop`] for a window on the same layer order: egui raises what was
+/// pressed, and the window stays above (also the next time it opens).
+pub fn backdrop_under(ctx: &egui::Context, id: impl std::hash::Hash, order: egui::Order, alpha: u8, window: &str) -> egui::Response {
+    let response = backdrop(ctx, id, order, alpha);
+    if response.is_pointer_button_down_on() {
         ctx.move_to_top(egui::LayerId::new(order, egui::Id::new(window)));
     }
+    response
 }
 
 /// gg sans Semibold at `size` (Discord's font-weight 600).

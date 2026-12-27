@@ -1176,7 +1176,9 @@ impl RustCord {
             match inserting {
                 Some(channel) => {
                     self.insert_into_composer(channel, &s.token());
-                    self.soundboard.open = None;
+                    if !ctx.input(|i| i.modifiers.shift) {
+                        self.soundboard.open = None;
+                    }
                 }
                 None => self.send_sound(&s),
             }

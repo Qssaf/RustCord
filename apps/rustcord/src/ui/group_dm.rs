@@ -167,6 +167,7 @@ impl RustCord {
         let owner = self.store.channels.get(&ch).and_then(|c| c.owner_id);
         let me = self.store.me_id();
         let mut open: Option<(User, egui::Pos2)> = None;
+        let mut mention = None;
         let mut menu: Option<(User, egui::Pos2)> = None;
         let mut invite = false;
         crate::ui::scroll::vertical().id_salt(("group_members", ch.0)).auto_shrink([false, false]).show(ui, |ui| {
@@ -236,7 +237,9 @@ impl RustCord {
                     sub.paint(ui, &painter, pos2(av.right() + 12.0, inner.center().y + 9.0), t.text_muted);
                 }
                 ui.set_opacity(opacity);
-                if resp.clicked() {
+                if resp.clicked() && ui.input(|i| i.modifiers.shift) {
+                    mention = Some(user.id);
+                } else if resp.clicked() {
                     open = Some((user.clone(), rect.left_top()));
                 } else if resp.secondary_clicked() {
                     menu = Some((user.clone(), resp.interact_pointer_pos().unwrap_or(rect.left_bottom())));
@@ -261,6 +264,9 @@ impl RustCord {
         });
         if let Some((user, at)) = open {
             self.open_profile(user, None, self.beside_member_list(at));
+        }
+        if let Some(user) = mention {
+            self.mention_in_chat(user);
         }
         if let Some((user, at)) = menu {
             self.open_person_menu(ch, user, at);

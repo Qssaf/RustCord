@@ -148,6 +148,21 @@ impl RustCord {
         self.after_reopening(channel, move |app| app.api("suppress_embeds", Method::PATCH, format!("/channels/{channel}/messages/{msg}"), Some(serde_json::json!({ "flags": flags | 4 }))));
     }
 
+    /// Remove everyone's reactions (or those with `emoji`) once you've
+    /// confirmed it, or at once with Shift held.
+    pub(super) fn ask_clear_reactions(&mut self, channel: Id, msg: Id, emoji: Option<ReactionEmoji>) {
+        if self.ctx.input(|i| i.modifiers.shift) {
+            self.clear_reactions(channel, msg, emoji);
+        } else {
+            self.message_confirm = Some((channel, msg, MessageConfirm::Clear(emoji)));
+        }
+    }
+
+    fn clear_reactions(&mut self, channel: Id, msg: Id, emoji: Option<ReactionEmoji>) {
+        let suffix = emoji.map(|e| format!("/{}", e.api_path())).unwrap_or_default();
+        self.remove_reactions(channel, format!("/channels/{channel}/messages/{msg}/reactions{suffix}"));
+    }
+
     fn remove_reactions(&mut self, channel: Id, path: String) {
         let delete = format!("reaction-remove:{path}");
         if self.api_busy(&delete) {
@@ -252,10 +267,7 @@ impl RustCord {
                 MessageConfirm::EndPoll => self.api(EXPIRE, Method::POST, format!("/channels/{channel}/polls/{msg}/expire"), None),
                 MessageConfirm::Publish => self.api(CROSSPOST, Method::POST, format!("/channels/{channel}/messages/{msg}/crosspost"), None),
                 MessageConfirm::SuppressEmbeds => self.suppress_embeds(channel, msg),
-                MessageConfirm::Clear(emoji) => {
-                    let suffix = emoji.map(|e| format!("/{}", e.api_path())).unwrap_or_default();
-                    self.remove_reactions(channel, format!("/channels/{channel}/messages/{msg}/reactions{suffix}"));
-                }
+                MessageConfirm::Clear(emoji) => self.clear_reactions(channel, msg, emoji),
             }
         } else if !answer.cancel {
             self.message_confirm = Some((channel, msg, action));
@@ -443,7 +455,7 @@ impl RustCord {
             return;
         }
         if let Some(emoji) = clear {
-            self.message_confirm = Some((channel, msg, MessageConfirm::Clear(Some(emoji))));
+            self.ask_clear_reactions(channel, msg, Some(emoji));
             return;
         }
         dialog.selected = selected;

@@ -775,7 +775,7 @@ impl RustCord {
         match act {
             FriendAct::Profile => {
                 if let Some(u) = person {
-                    self.open_profile(u, None, pos + vec2(-320.0, -40.0));
+                    self.show_profile(u, None, pos + vec2(-320.0, -40.0));
                 }
             }
             FriendAct::Mention => self.mention_in_chat(user),

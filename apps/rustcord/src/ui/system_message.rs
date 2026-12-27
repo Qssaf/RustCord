@@ -156,8 +156,7 @@ impl RustCord {
                             self.profiles_wanted.borrow_mut().push((user.id, self.guild_of(m)));
                         }
                         if r.clicked() {
-                            let at = r.interact_pointer_pos().unwrap_or(r.rect.left_bottom());
-                            actions.push(UiAction::OpenProfile { user: Box::new(user.clone()), guild: self.guild_of(m), pos: at + vec2(12.0, -40.0) });
+                            actions.push(super::chat::person_click(&r, m, user, self.guild_of(m), super::chat::Spot::Notice));
                         }
                     }
                     Part::Link(s, go) => {

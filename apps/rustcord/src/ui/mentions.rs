@@ -648,6 +648,15 @@ impl RustCord {
         Some(user_insert(&user, nick.as_deref(), &mut self.compose.picked))
     }
 
+    /// A mention of anyone, on the "@" list or not, as [`user_insert`] writes it.
+    pub(super) fn mention_text(&mut self, id: Id, ch: Id) -> String {
+        let guild = self.store.channels.get(&ch).and_then(|c| c.guild_id);
+        let me = self.store.me.as_ref().filter(|u| u.id == id);
+        let Some(user) = me.or_else(|| self.store.users.get(&id)).cloned() else { return format!("<@{id}> ") };
+        let nick = guild.and_then(|g| self.store.members.get(&(g, id))).and_then(|m| m.nick.clone()).or_else(|| self.store.nick_in(guild, Some(ch), id));
+        user_insert(&user, nick.as_deref(), &mut self.compose.picked)
+    }
+
     /// [`Self::resolve_mentions`] for a command's text: what was picked into it
     /// (see `CommandOption::named`) comes first, whatever else has the name.
     pub(super) fn resolve_picked(&self, text: &str, named: &[(char, String, String)], ch: Id) -> String {

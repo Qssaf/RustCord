@@ -1107,6 +1107,7 @@ impl RustCord {
         // As Discord's client does: ask whether the DM can be rung, then join and ring.
         log::info!("call: asking Discord whether {channel} can be rung");
         self.call_check = Some(channel);
+        self.call_silent = false;
         self.api("call-check", reqwest::Method::GET, format!("/channels/{channel}/call"), None);
     }
 
@@ -1246,7 +1247,7 @@ impl RustCord {
                         let ringable = v["ringable"].as_bool().unwrap_or(false);
                         log::info!("call: {channel} ringable: {ringable}");
                         self.join_voice(channel);
-                        if ringable {
+                        if ringable && !self.call_silent {
                             self.ring_when_connected = Some(channel);
                         }
                     }

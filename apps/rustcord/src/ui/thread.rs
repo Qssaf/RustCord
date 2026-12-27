@@ -471,7 +471,7 @@ impl RustCord {
         let (Some(id), Some(guild)) = (Id::from_value(&d["thread_id"]), Id::from_value(&d["guild_id"])) else { return };
         let members = d["members"].as_array().map_or(&[][..], Vec::as_slice);
         for p in d["presences"].as_array().into_iter().flatten().chain(members.iter().map(|m| &m["presence"])).filter(|p| p.is_object()) {
-            self.store.presence_update(p);
+            self.store.presence_update(Some(guild), p);
         }
         let mut r = Roster { id, guild, users: HashSet::new(), rows: Vec::new(), dirty: true };
         r.users = members.iter().filter_map(|m| r.member(&mut self.store, m)).collect();
@@ -622,6 +622,8 @@ impl RustCord {
         if let Some((user, menu, at)) = clicked {
             if menu {
                 self.thread_member_menu(guild, id, user, at);
+            } else if ui.input(|i| i.modifiers.shift) {
+                self.mention_in_chat(user.id);
             } else {
                 self.open_profile(user, Some(guild), self.beside_member_list(at));
             }

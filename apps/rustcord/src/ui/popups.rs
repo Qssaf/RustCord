@@ -226,26 +226,25 @@ impl RustCord {
         }
         sort_dests(&mut dests, &self.channel_history);
         dests.retain(|d| matches_search(&d.label, &d.sub, &search));
+        let first = f.first();
+        dests.sort_by_key(|d| first.iter().position(|t| *t == d.id).unwrap_or(usize::MAX));
+        // (As in Discord, where it comes from is only found by a search.)
+        if search.is_empty() {
+            dests.retain(|d| d.id != f.channel || f.targets.contains(&d.id));
+        }
 
-        // The dimmed app behind the dialog; a click there closes it.
-        crate::style::backdrop(ctx, "forward_dim", Order::Foreground, 170);
         let mut send = false;
         let mut open_picker: Option<egui::Pos2> = None;
         let mut open = true;
-        let window = egui::Window::new(if f.clip.is_some() { crate::i18n::tr("Share Clip") } else if f.theme.is_some() { crate::i18n::tr("Share Custom Theme") } else if f.share.is_some() { crate::i18n::tr("Share Profile") } else { crate::i18n::tr("Forward To") })
+        let title = if f.clip.is_some() { crate::i18n::tr("Share Clip") } else if f.theme.is_some() { crate::i18n::tr("Share Custom Theme") } else if f.share.is_some() { crate::i18n::tr("Share Profile") } else { crate::i18n::tr("Forward To") };
+        let window = forward_window(ctx, title, f.clip.is_some())
             .open(&mut open)
-            .order(Order::Foreground)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
-            .default_width(440.0)
             .frame(Frame::window(&ctx.style()).fill(t.bg_primary).inner_margin(16.0))
-            // (Over the window it shares from: the Checkpoint, or Settings.)
-            .order(if f.clip.is_some() { egui::Order::Tooltip } else if f.card.is_some() { egui::Order::Foreground } else { egui::Order::Middle })
             .show(ctx, |ui| {
                 ui.ctx().move_to_top(ui.layer_id());
                 let what = if f.clip.is_some() { crate::i18n::tr("Select where you want to share this clip.") } else if f.theme.is_some() { crate::i18n::tr("Make your friends Discord match yours with sharing.") } else if f.card.is_some() { crate::i18n::tr("Select where you want to share your Checkpoint.") } else if f.share.is_some() { crate::i18n::tr("Select where you want to share this profile.") } else { crate::i18n::tr("Select where you want to share this message.") };
-                ui.label(RichText::new(what).color(t.text_muted));
+                let full = f.targets.len() >= f.most() && f.most() > 1;
+                ui.label(RichText::new(if full { crate::i18n::trf("Maximum {count} places at once.", &[("count", &f.most())]) } else { what.to_string() }).color(t.text_muted));
                 ui.add_space(8.0);
                 let (search_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
                 let mut sui = ui.new_child(egui::UiBuilder::new().max_rect(search_rect));
@@ -254,9 +253,12 @@ impl RustCord {
                 crate::ui::scroll::vertical().max_height(300.0).auto_shrink([false, true]).show(ui, |ui| {
                     for d in &dests {
                         let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::click());
-                        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                        let selected = f.target == Some(d.id);
-                        if selected || resp.hovered() {
+                        let selected = f.targets.contains(&d.id);
+                        let off = full && !selected;
+                        let resp = resp.on_hover_cursor(if off { egui::CursorIcon::NotAllowed } else { egui::CursorIcon::PointingHand });
+                        let before = ui.opacity();
+                        ui.multiply_opacity(if off { 0.5 } else { 1.0 });
+                        if selected || resp.hovered() && !off {
                             ui.painter().rect_filled(rect, 4.0, t.bg_hover);
                         }
                         let av = Rect::from_center_size(pos2(rect.left() + 22.0, rect.center().y), vec2(30.0, 30.0));
@@ -281,7 +283,7 @@ impl RustCord {
                             let w = painter.layout_no_wrap(d.label.clone(), FontId::proportional(15.0), t.header_primary).size().x;
                             painter.text(pos2(rect.left() + 54.0 + w, rect.center().y), Align2::LEFT_CENTER, &d.sub, FontId::proportional(13.0), t.text_muted);
                         }
-                        // Square checkbox on the right, ticked for the one target.
+                        // Square checkbox on the right.
                         let box_r = Rect::from_center_size(pos2(rect.right() - 22.0, rect.center().y), vec2(20.0, 20.0));
                         if selected {
                             ui.painter().rect_filled(box_r, 4.0, t.accent);
@@ -290,8 +292,9 @@ impl RustCord {
                             let edge = if resp.hovered() { t.interactive_hover } else { t.interactive_normal };
                             ui.painter().rect_stroke(box_r, 4.0, Stroke::new(2.0_f32, edge));
                         }
+                        ui.set_opacity(before);
                         if resp.clicked() {
-                            f.target = Some(d.id);
+                            f.toggle(d.id);
                         }
                     }
                 });
@@ -336,7 +339,9 @@ impl RustCord {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    let send_w = super::button::Button::primary("Send").measure(ui);
+                    let count = f.targets.len();
+                    let label = if count > 1 { crate::i18n::trf("Send ({count})", &[("count", &count)]) } else { crate::i18n::tr("Send").to_string() };
+                    let send_w = super::button::Button::primary(&label).measure(ui);
                     let note_w = (ui.available_width() - send_w - 8.0).max(80.0);
                     let (rect, _) = ui.allocate_exact_size(vec2(note_w, 40.0), Sense::hover());
                     let note_id = crate::features::forward_note_id();
@@ -361,8 +366,7 @@ impl RustCord {
                             .margin(vec2(0.0, 0.0))
                             .desired_width(edit_r.width()),
                     );
-                    let can_send = f.target.is_some();
-                    send |= super::button::Button::primary("Send").enabled(can_send).show(ui, &t).clicked();
+                    send |= super::button::Button::primary(&label).enabled(count > 0).show(ui, &t).clicked();
                 });
             });
         // Clicking off the dialog closes it, unless a message is typed in;
@@ -372,7 +376,7 @@ impl RustCord {
         if !open || off || ctx.input(|i| i.key_pressed(Key::Escape)) {
             return;
         }
-        let picker_channel = f.target.or((f.channel != Id(0)).then_some(f.channel));
+        let picker_channel = f.targets.first().copied().or((f.channel != Id(0)).then_some(f.channel));
         self.forward = Some(f);
         if let Some(at) = open_picker {
             self.open_emoji_picker(PickerTarget::ForwardNote { channel: picker_channel }, at);
@@ -976,6 +980,19 @@ pub fn dismissed_id() -> egui::Id {
     egui::Id::new("emoji_picker_dismissed")
 }
 
+/// The Forward window over the dimmed app, where a click closes it. A clip is
+/// shared from Settings' own windows, which are on the topmost layer.
+fn forward_window<'a>(ctx: &egui::Context, title: &str, clip: bool) -> egui::Window<'a> {
+    let layer = if clip { Order::Tooltip } else { Order::Foreground };
+    crate::style::backdrop(ctx, "forward_dim", layer, 170);
+    egui::Window::new(title)
+        .order(layer)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+        .default_width(440.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1006,6 +1023,20 @@ mod tests {
         sort_dests(&mut dests, &[Id(3), Id(2)]);
         let ids: Vec<u64> = dests.iter().map(|d| d.id.0).collect();
         assert_eq!(ids, vec![3, 2, 1, 4, 5]);
+    }
+
+    #[test]
+    fn the_forward_window_is_over_the_dimmed_app() {
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 700.0));
+        for clip in [false, true] {
+            let ctx = egui::Context::default();
+            for _ in 0..3 {
+                let _ = ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
+                    forward_window(ctx, "Forward To", clip).show(ctx, |ui| ui.allocate_space(vec2(300.0, 300.0)));
+                });
+            }
+            assert_eq!(ctx.layer_id_at(screen.center()).map(|l| l.id), Some(egui::Id::new("Forward To")));
+        }
     }
 
     #[test]

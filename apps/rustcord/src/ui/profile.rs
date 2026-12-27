@@ -10,6 +10,7 @@ use super::profile_theme as theme;
 use super::{paint_avatar, paint_status_dot, status_label, SizedOffScreen};
 use crate::app::RustCord;
 use crate::store::RoleRank;
+use super::profile_reply::Host;
 use crate::style::{bold, bold_font, icon, icon_font, overlay, rgb, POPOUT_SHADOW};
 use discord::http::ProfileView;
 use discord::model::{channel_kind, Id, Message, User};
@@ -375,8 +376,8 @@ struct CardOut {
     /// "React to status / activity / avatar" clicked: the emoji picker here,
     /// for this (what's quoted).
     status_react: Option<(egui::Pos2, ReplySource, String)>,
-    /// "Reply to …" clicked (what's quoted).
-    status_reply: Option<(ReplySource, String)>,
+    /// "Reply to …" clicked, on this bubble, avatar or activity.
+    status_reply: Option<(ReplySource, Rect)>,
     /// One of an app's command buttons clicked.
     command: Option<String>,
     /// Settings → Profiles: the bio's emoji button (where).
@@ -1404,12 +1405,12 @@ impl RustCord {
         let dot = av_size * 0.1;
         paint_status_dot(ui, av.right_bottom() - vec2(av_size * 0.15, av_size * 0.15), dot, self.store.dot_status(user.id), bg);
         // Someone else's avatar: Discord's React / Reply bar at its top-right.
-        if !is_me && !user.bot && edit.is_none() && kind != CardKind::Account {
+        if !is_me && !user.bot && edit.is_none() && kind != CardKind::Account && self.profile_reply.is_none() {
             let fill = self.themed_surface(user.id, guild, 0x2c2d32).unwrap_or_else(|| surface_highest(&self.theme));
             let id = egui::Id::new(("avatar_bar", user.id.0, kind as u8));
             match interaction_bar(ui, t, id, av, pos2(av.right() + 8.0, av.top() - 4.0), ReplySource::Avatar, fill, Stroke::new(1.0_f32, t.border_subtle)) {
                 Some((true, cell)) => out.status_react = Some((cell.left_bottom(), ReplySource::Avatar, String::new())),
-                Some((false, _)) => out.status_reply = Some((ReplySource::Avatar, String::new())),
+                Some((false, _)) => out.status_reply = Some((ReplySource::Avatar, av)),
                 None => {}
             }
         }
@@ -1430,7 +1431,7 @@ impl RustCord {
                 CardKind::Account => (av.right() + 14.0, banner.bottom() - 10.0, w - av_size - 46.0),
             };
             let hovered = is_me && eframe::pointer_over(ui, Rect::from_min_size(pos2(left, top), vec2(widest, 36.0)));
-            let said = status.as_ref().map(|(_, text)| text.clone());
+            let said = status.is_some() && self.profile_reply.is_none();
             let (emoji, text, color) = match status {
                 Some((e, text)) => (e, text, t.text_normal),
                 None => (None, crate::i18n::tr("Add Status").to_string(), if hovered { t.text_normal } else { t.text_muted }),
@@ -1472,11 +1473,11 @@ impl RustCord {
             // Someone else's: Discord's React / Reply bar rides the bubble's
             // top-right corner while the pointer is on either (60 × 30, two
             // 26 × 24 buttons).
-            if let (false, false, Some(said)) = (is_me, user.bot, said) {
+            if said && !is_me && !user.bot {
                 let id = egui::Id::new(("status_bar", user.id.0, kind as u8));
                 match interaction_bar(ui, t, id, bubble, pos2(bubble.right() - 8.0, bubble.top() - 16.0), ReplySource::Status, fill, edge) {
-                    Some((true, cell)) => out.status_react = Some((cell.left_bottom(), ReplySource::Status, said)),
-                    Some((false, _)) => out.status_reply = Some((ReplySource::Status, said)),
+                    Some((true, cell)) => out.status_react = Some((cell.left_bottom(), ReplySource::Status, self.status_details(user.id))),
+                    Some((false, _)) => out.status_reply = Some((ReplySource::Status, bubble)),
                     None => {}
                 }
             }
@@ -2063,13 +2064,13 @@ impl RustCord {
                     let top = ui.cursor().top();
                     out.listen_along |= self.activity_card(ui, a, user.id, true);
                     // Someone else's: React / Reply on it, as on Discord's.
-                    if !is_me && !user.bot {
+                    if !is_me && !user.bot && self.profile_reply.is_none() {
                         let card = Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=ui.cursor().top());
                         let fill = self.themed_surface(user.id, guild, 0x2c2d32).unwrap_or_else(|| surface_highest(&self.theme));
                         let id = egui::Id::new(("activity_bar", user.id.0, kind as u8));
                         match interaction_bar(ui, t, id, card, pos2(card.right() - 8.0, card.top() + 8.0), ReplySource::Activity, fill, Stroke::new(1.0_f32, t.border_subtle)) {
                             Some((true, cell)) => out.status_react = Some((cell.left_bottom(), ReplySource::Activity, String::new())),
-                            Some((false, _)) => out.status_reply = Some((ReplySource::Activity, String::new())),
+                            Some((false, _)) => out.status_reply = Some((ReplySource::Activity, card)),
                             None => {}
                         }
                     }
@@ -2279,17 +2280,10 @@ impl RustCord {
                 }
             } else if let Some(draft) = dm_draft {
                 let id = egui::Id::new(("profile_dm", user.id.0));
-                // ("Reply to status" turns the box into the reply's.)
-                let replying = ui.data(|d| d.get_temp::<(ReplySource, String)>(egui::Id::new(("status_reply", user.id.0)))).map(|(source, _)| source);
                 // (By the name they go by here: their server nickname, like Discord's.)
                 let shown = crate::streamer::name(&user);
                 let name = member.as_ref().and_then(|m| m.nick.as_deref()).unwrap_or(&shown);
-                let hint = match replying {
-                    Some(ReplySource::Status) => crate::i18n::trf("Reply to {username}'s status", &[("username", &name)]),
-                    Some(ReplySource::Activity) => crate::i18n::trf("Reply to {username}'s activity", &[("username", &name)]),
-                    Some(ReplySource::Avatar) => crate::i18n::trf("Reply to {username}'s avatar", &[("username", &name)]),
-                    None => crate::i18n::trf("Message @{name}", &[("name", &name)]),
-                };
+                let hint = crate::i18n::trf("Message @{name}", &[("name", &name)]);
                 let focused = ui.memory(|m| m.has_focus(id));
                 let enter = focused && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter));
                 // Discord's box, 8 px corners: black 12 % inside a 1 px edge
@@ -2458,8 +2452,8 @@ impl RustCord {
         if let Some((at, source, status)) = status_react {
             self.open_emoji_picker(crate::features::PickerTarget::StatusReact { user: user.id, source, status }, at);
         }
-        if let Some((source, status)) = status_reply {
-            self.reply_to_status_in_dm(user.id, source, &status);
+        if let (Some((source, target)), Some(dm)) = (status_reply, self.current_channel) {
+            self.open_profile_reply(Host::Panel(dm), user, None, source, target, card.center().x);
         }
         if let Some(at) = more {
             // (The panel is at the window's edge: the menu opens leftwards.)
@@ -2508,7 +2502,8 @@ impl RustCord {
         let bg = self.popout_background(user.id, guild);
         // A menu of the card's that is open now takes this frame's clicks
         // and Escape (even the one that closes it).
-        let menu_open = self.profile_more.is_some() || self.remove_friend.is_some() || self.tag_popout.is_some() || ctx.memory(|m| m.any_popup_open());
+        // (Escape closes a reply to their status before the card.)
+        let menu_open = self.profile_more.is_some() || self.remove_friend.is_some() || self.tag_popout.is_some() || ctx.memory(|m| m.any_popup_open()) || self.on_profile_reply(ctx) || (self.profile_reply.is_some() && ctx.input(|i| i.key_pressed(Key::Escape)));
         let mut draft = self.profile.as_mut().map(|p| std::mem::take(&mut p.dm_draft)).unwrap_or_default();
         let mut actions = Vec::new();
         let mut out = CardOut::default();
@@ -2541,9 +2536,8 @@ impl RustCord {
         if let Some((at, source, status)) = out.status_react.take() {
             self.open_emoji_picker(crate::features::PickerTarget::StatusReact { user: user.id, source, status }, at);
         }
-        if let Some(reply) = out.status_reply.take() {
-            ctx.data_mut(|d| d.insert_temp::<(ReplySource, String)>(egui::Id::new(("status_reply", user.id.0)), reply));
-            ctx.memory_mut(|m| m.request_focus(egui::Id::new(("profile_dm", user.id.0))));
+        if let Some((source, target)) = out.status_reply.take() {
+            self.open_profile_reply(Host::Card, &user, guild, source, target, area.response.rect.center().x);
         }
         if let Some(name) = out.command.take() {
             if let Some(ch) = self.viewport_channel() {
@@ -2614,33 +2608,14 @@ impl RustCord {
             }
         }
         if out.message {
-            let reply_id = egui::Id::new(("status_reply", user.id.0));
-            let replying = ctx.data(|d| d.get_temp::<(ReplySource, String)>(reply_id));
-            let text = self.profile.as_ref().map(|p| p.dm_draft.trim().to_string()).unwrap_or_default();
-            match replying {
-                // A reply to their status goes out from here; you stay where you are.
-                Some((source, status)) => {
-                    if !text.is_empty() {
-                        ctx.data_mut(|d| d.remove::<(ReplySource, String)>(reply_id));
-                        if let Some(p) = self.profile.as_mut() {
-                            p.dm_draft.clear();
-                        }
-                        self.status_interaction(user.id, source, &status, true, &text);
-                    }
-                }
-                None => {
-                    if let Some(p) = self.profile.as_mut() {
-                        p.dm_draft.clear();
-                    }
-                    self.open_dm_from(user.id, text, None, Some("user_profile"));
-                }
-            }
+            let text = self.profile.as_mut().map(|p| std::mem::take(&mut p.dm_draft).trim().to_string()).unwrap_or_default();
+            self.open_dm_from(user.id, text, None, Some("user_profile"));
         } else if out.edit_profile {
             self.profile = None;
             self.settings_tab = crate::app::SettingsTab::Profiles;
             self.settings_open = true;
         } else if !menu_open && self.profile_more.is_none() && ((area.response.clicked_elsewhere() && ctx.cumulative_pass_nr() > opened + 1) || ctx.input(|i| i.key_pressed(Key::Escape))) {
-            self.profile = None;
+            self.profile_closed = self.profile.take().and_then(|p| Some((ctx.cumulative_pass_nr(), p.user.id, p.from?)));
         }
     }
 
@@ -3003,24 +2978,6 @@ impl RustCord {
         let nonce = Id(Id::from_timestamp_ms(chrono::Utc::now().timestamp_millis().max(0) as u64).0 | (user.0 & 0xFFF)).to_string();
         self.backend.send(crate::backend::Command::SendInvite { user, dm, content, nonce, location: Some("user_profile") });
         self.toast_success(crate::i18n::tr(if replied { "Reply sent" } else { "Reaction sent" }));
-    }
-
-    /// "Reply to status" where there's no message box on the card (the DM
-    /// panel, the full profile): the quote goes into your DM's message box.
-    fn reply_to_status_in_dm(&mut self, user: Id, source: ReplySource, status: &str) {
-        let name = self.store.users.get(&user).map(|u| u.display_name().to_string()).unwrap_or_default();
-        let dm = self.store.channels.private().find(|c| c.kind == channel_kind::DM && c.recipients.first().is_some_and(|u| u.id == user)).map(|c| c.id);
-        self.full_profile = None;
-        match dm {
-            Some(ch) => {
-                self.current_guild = None;
-                self.select_channel(Some(ch));
-                let draft = self.drafts.entry(ch).or_default();
-                *draft = status_quote(true, &name, source, status) + draft;
-                self.compose.focus_composer = true;
-            }
-            None => self.open_dm_with(user, String::new()),
-        }
     }
 
     /// The names of `app`'s slash commands where you are, as far as the
@@ -3579,7 +3536,7 @@ impl RustCord {
         let frame = self.want_profile_frame(user.id, guild);
         let t = self.theme.clone();
         let screen = ctx.screen_rect();
-        let mut close = ctx.input(|i| i.key_pressed(Key::Escape));
+        let mut close = self.profile_reply.is_none() && ctx.input(|i| i.key_pressed(Key::Escape));
         close |= crate::style::backdrop(ctx, "full_profile_bg", Order::Foreground, 184).clicked() && ctx.cumulative_pass_nr() > opened + 1;
         // Discord's sizes (its modal-v2 CSS, read 2026-11-23): the whole window
         // below 929 px wide / 785 px tall, else 962 wide (48 px clear each
@@ -3604,8 +3561,8 @@ impl RustCord {
         let mut out = CardOut::default();
         let (mut message, mut open_guild, mut open_user) = (false, None, None);
         let mut add_connection = false;
-        // React (where its picker opens) or Reply (None) on an activity card, and what's quoted.
-        let mut activity_pick: Option<(Option<egui::Pos2>, String)> = None;
+        // React on an activity card: where its picker opens.
+        let mut activity_react: Option<egui::Pos2> = None;
         let mut listen = false;
         let is_me = Some(user.id) == self.store.me_id();
         egui::Area::new(egui::Id::new("full_profile")).order(Order::Foreground).fixed_pos(modal.min).show(ctx, |ui| {
@@ -3859,12 +3816,12 @@ impl RustCord {
                             let top = ui.cursor().top();
                             listen |= self.activity_card(ui, a, user.id, false);
                             // Someone else's: React / Reply on each.
-                            if !is_me && !user.bot {
+                            if !is_me && !user.bot && self.profile_reply.is_none() {
                                 let card = Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=ui.cursor().top());
                                 let id = egui::Id::new(("full_activity_bar", user.id.0, i));
                                 match interaction_bar(ui, &ct, id, card, pos2(card.right() - 8.0, card.top() + 8.0), ReplySource::Activity, surface_highest(&ct), Stroke::new(1.0_f32, ct.border_subtle)) {
-                                    Some((true, cell)) => activity_pick = Some((Some(cell.left_bottom()), String::new())),
-                                    Some((false, _)) => activity_pick = Some((None, String::new())),
+                                    Some((true, cell)) => activity_react = Some(cell.left_bottom()),
+                                    Some((false, _)) => out.status_reply = Some((ReplySource::Activity, card)),
                                     None => {}
                                 }
                             }
@@ -3911,17 +3868,11 @@ impl RustCord {
         if let Some((at, source, status)) = out.status_react.take() {
             self.open_emoji_picker(crate::features::PickerTarget::StatusReact { user: user.id, source, status }, at);
         }
-        if let Some((source, status)) = out.status_reply.take() {
-            self.reply_to_status_in_dm(user.id, source, &status);
-            return;
+        if let Some((source, target)) = out.status_reply.take() {
+            self.open_profile_reply(Host::Full, &user, guild, source, target, target.center().x);
         }
-        match activity_pick {
-            Some((Some(at), details)) => self.open_emoji_picker(crate::features::PickerTarget::StatusReact { user: user.id, source: ReplySource::Activity, status: details }, at),
-            Some((None, details)) => {
-                self.reply_to_status_in_dm(user.id, ReplySource::Activity, &details);
-                return;
-            }
-            None => {}
+        if let Some(at) = activity_react {
+            self.open_emoji_picker(crate::features::PickerTarget::StatusReact { user: user.id, source: ReplySource::Activity, status: String::new() }, at);
         }
         // The card's Message / Friend buttons.
         message |= out.message;
@@ -4222,7 +4173,7 @@ impl RustCord {
         }
         let t = self.theme.clone();
         let screen = ctx.screen_rect();
-        let mut close = ctx.input(|i| i.key_pressed(Key::Escape));
+        let mut close = self.profile_reply.is_none() && ctx.input(|i| i.key_pressed(Key::Escape));
         close |= crate::style::backdrop(ctx, "full_profile_bg", Order::Foreground, 184).clicked() && ctx.cumulative_pass_nr() > opened + 1;
         let data = self.profiles.get(&(user.id, guild));
         let profile = data.and_then(|r| r.as_ref().ok()).cloned();

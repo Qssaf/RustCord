@@ -35,6 +35,7 @@ struct Popups {
     hide_video: Option<bool>,
     profile: Option<crate::features::ProfilePopout>,
     profile_more: Option<super::ProfileMore>,
+    profile_reply: Option<super::profile_reply::ProfileReply>,
     full_profile: Option<crate::features::FullProfile>,
     message: Option<crate::app::ContextMenu>,
     emoji: Option<crate::features::EmojiPicker>,
@@ -59,6 +60,7 @@ impl Popups {
         swap(&mut self.invite, &mut app.invite);
         swap(&mut self.hide_video, &mut app.voice_ui.hide_own_video_alert);
         swap(&mut self.profile, &mut app.profile);
+        swap(&mut self.profile_reply, &mut app.profile_reply);
         swap(&mut self.profile_more, &mut app.profile_more);
         swap(&mut self.full_profile, &mut app.full_profile);
         swap(&mut self.message, &mut app.context_menu);
@@ -213,6 +215,7 @@ impl RustCord {
                 self.picker_favorites_menu_ui(ctx);
                 self.profile_ui(ctx);
                 self.full_profile_ui(ctx);
+                self.profile_reply_ui(ctx);
                 self.profile_more_ui(ctx);
                 self.share_picker_ui(ctx);
                 if self.invite.is_some() {

@@ -16,6 +16,8 @@ use serde_json::json;
 /// Discord's limit for each favourites list.
 pub const MAX_FAVORITES: usize = 250;
 const MENU: &str = "expr_fav_menu";
+/// Where an Alt + click waits for the picker to be done.
+const STARRED: &str = "expr_fav_starred";
 
 /// A favourites change waiting for Discord's answer.
 pub enum FavEdit {
@@ -72,9 +74,38 @@ pub fn context_click(resp: &egui::Response, target: impl FnOnce() -> FavTarget) 
     resp.ctx.data_mut(|d| d.insert_temp(id, menu));
 }
 
+/// Discord's Alt + click on an emoji or sticker (`resp` a cell): a favourite,
+/// or no longer one, and the picker stays. Whether it was that.
+pub fn alt_click(resp: &egui::Response, target: impl FnOnce() -> FavTarget) -> bool {
+    let alt = resp.clicked() && resp.ctx.input(|i| i.modifiers.alt && !i.modifiers.ctrl);
+    if alt {
+        let target = target();
+        resp.ctx.data_mut(|d| d.insert_temp(egui::Id::new(STARRED), target));
+    }
+    alt
+}
+
 impl RustCord {
+    fn toggle_picker_favorite(&mut self, target: FavTarget) {
+        let Some(f) = self.compose.frecency.as_ref() else { return };
+        let edit = match target {
+            FavTarget::Emoji { key, .. } => {
+                let on = !f.favorite_emoji.contains(&key);
+                FavEdit::Emoji(key, on)
+            }
+            FavTarget::Sticker(id) => FavEdit::Sticker(id, !f.favorite_stickers.contains(&id)),
+            FavTarget::Sound { .. } => return,
+        };
+        self.edit_favorites(edit, false);
+    }
+
     /// The picker's right-click menu, if one is open.
     pub fn picker_favorites_menu_ui(&mut self, ctx: &egui::Context) {
+        let starred = egui::Id::new(STARRED);
+        if let Some(target) = ctx.data(|d| d.get_temp::<FavTarget>(starred)) {
+            ctx.data_mut(|d| d.remove::<FavTarget>(starred));
+            self.toggle_picker_favorite(target);
+        }
         let id = egui::Id::new((MENU, ctx.viewport_id()));
         let Some(menu) = ctx.data(|d| d.get_temp::<FavMenu>(id)) else { return };
         // (Gone with the picker.)
@@ -184,12 +215,7 @@ impl RustCord {
             }
         }
         if toggle {
-            let on = favourite != Some(true);
-            match menu.target {
-                FavTarget::Emoji { key, .. } => self.edit_favorites(FavEdit::Emoji(key, on), false),
-                FavTarget::Sticker(id) => self.edit_favorites(FavEdit::Sticker(id, on), false),
-                FavTarget::Sound { .. } => {}
-            }
+            self.toggle_picker_favorite(menu.target);
         }
         let closed = toggle || acted || copied || away || empty || ctx.input(|i| i.key_pressed(Key::Escape));
         // (A newer right-click replaced it: keep that one.)

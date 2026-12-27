@@ -100,6 +100,9 @@ pub struct ChannelMessages {
     /// The newest messages from before such a jump, for Jump To Present
     /// while nothing has arrived since (Discord web's cached present).
     pub present: Vec<Message>,
+    /// What came live while the newest page was on its way: that page may
+    /// have been made before it.
+    arrived: Vec<Message>,
 }
 
 /// Why a page of messages didn't come.
@@ -542,7 +545,7 @@ pub struct Store {
     pub guild_notify: HashMap<Id, GuildNotify>,
     /// Flags of each server channel's notification override (opted in, favourited…).
     pub channel_flags: HashMap<Id, u64>,
-    pub presences: HashMap<Id, Presence>,
+    pub presences: crate::statuses::Statuses,
     pub relationships: HashMap<Id, Relationship>,
     /// Discord's friend suggestions (Friends → Suggestions), by the suggested person.
     pub friend_suggestions: HashMap<Id, FriendSuggestion>,
@@ -595,8 +598,6 @@ pub struct Store {
     /// on this connection; READY, RESUMED and the server's GUILD_CREATE or
     /// GUILD_DELETE clear it, as in Discord.
     pub channel_info_asked: HashSet<Id>,
-    /// When the shown presence was processed (`processed_at_timestamp`).
-    presence_ts: HashMap<Id, u64>,
     /// Mute / deafen / stream flags of everyone in voice, by (channel, user):
     /// see [`Self::voice_flags_in`].
     pub voice_flags: HashMap<(Id, Id), VoiceFlags>,
@@ -1120,9 +1121,7 @@ impl Store {
             self.apply_guild_settings(&s);
         }
 
-        // Server presences, then friends' (see `put_presence` for why).
         self.presences.clear();
-        self.presence_ts.clear();
         self.voice.clear();
         self.voice_at.clear();
         self.voice_flags.clear();
@@ -1138,13 +1137,13 @@ impl Store {
                     self.activity_instance(instance);
                 }
                 for p in g["presences"].as_array().into_iter().flatten() {
-                    self.put_presence(p);
+                    self.put_presence(gid, p);
                 }
             }
         }
         let friends = d["merged_presences"]["friends"].as_array().or_else(|| d["presences"].as_array());
         for p in friends.into_iter().flatten() {
-            self.put_presence(p);
+            self.put_presence(None, p);
         }
 
         self.relationships.clear();
@@ -1383,6 +1382,7 @@ impl Store {
         self.members_requested.retain(|(g, _)| *g != id);
         self.server_acks.retain(|(g, _), _| *g != id);
         self.member_lists.retain(|(g, _), _| *g != id);
+        self.presences.forget(Some(id));
         if self.events.remove(&id).is_some() {
             self.events_version += 1;
         }
@@ -2911,7 +2911,7 @@ impl Store {
     pub fn member_list_update(&mut self, v: &Value) {
         let Some(gid) = Id::from_value(&v["guild_id"]) else { return };
         let Some(list_id) = v["id"].as_str() else { return };
-        let mut fresh_presences = Vec::new();
+        let mut fresh = Vec::new();
         // Members this update brings: only theirs go into the shared member
         // cache. The rest of the list is as old as the op that brought it,
         // and copying it back each time undid newer GUILD_MEMBER_UPDATEs.
@@ -2931,17 +2931,20 @@ impl Store {
                     for (i, item) in op["items"].as_array().into_iter().flatten().enumerate() {
                         list.set(start + i, parse_list_row(item));
                         fresh_members.extend(list.row(start + i).map(list_member));
+                        fresh.push(item);
                     }
                 }
                 "INSERT" => {
                     let Some(at) = index(&op["index"]) else { continue };
                     list.insert(at, parse_list_row(&op["item"]));
                     fresh_members.extend(list.row(at).map(list_member));
+                    fresh.push(&op["item"]);
                 }
                 "UPDATE" => {
                     let Some(at) = index(&op["index"]) else { continue };
                     list.set(at, parse_list_row(&op["item"]));
                     fresh_members.extend(list.row(at).map(list_member));
+                    fresh.push(&op["item"]);
                 }
                 "DELETE" => {
                     let Some(at) = index(&op["index"]) else { continue };
@@ -2965,17 +2968,13 @@ impl Store {
             let end: usize = list.groups.iter().map(|(_, n)| *n as usize + 1).sum();
             drop(list.rows.split_off(&end));
         }
-        // Keep the shared presence/user caches warm from the list.
-        for m in list.sent() {
-            fresh_presences.push((m.user.clone(), m.presence.clone()));
-        }
-        for (u, p) in fresh_presences {
-            // People RustCord already tracks get live PRESENCE_UPDATEs; the list's
-            // copy is this server's view and mustn't replace theirs.
-            if !self.presence_ts.contains_key(&u.id) && (p.status != "offline" || self.presences.contains_key(&u.id)) {
-                self.presences.insert(u.id, p);
+        for m in fresh.into_iter().filter_map(|item| item.get("member")) {
+            if let Ok(u) = User::deserialize(&m["user"]) {
+                self.users.entry(u.id).or_insert(u);
             }
-            self.users.entry(u.id).or_insert(u);
+            if m["presence"].is_object() {
+                self.put_presence(Some(gid), &m["presence"]);
+            }
         }
         for (uid, info) in fresh_members {
             self.members.insert((gid, uid), info);
@@ -3344,34 +3343,29 @@ impl Store {
 
     // ---- presence & friends -----------------------------------------------
 
-    /// A PRESENCE_UPDATE, or one entry of READY_SUPPLEMENTAL's presences.
-    pub fn presence_update(&mut self, v: &Value) {
+    /// A PRESENCE_UPDATE, or a presence another event brought: `from` a
+    /// server, or (`None`) as your friend.
+    pub fn presence_update(&mut self, from: Option<Id>, v: &Value) {
         if let Ok(u) = User::deserialize(&v["user"]) {
             if !u.username.is_empty() && Some(u.id) != self.me_id() {
                 self.users.insert(u.id, u);
             }
         }
-        self.put_presence(v);
+        self.put_presence(from, v);
     }
 
-    /// Someone has a presence per shared server plus one as a friend, and
-    /// they can differ (a server can hide activities). Discord shows the most
-    /// recently processed copy and, on a tie, the first one it got — servers
-    /// come before friends. (Checked against the web client.)
-    fn put_presence(&mut self, v: &Value) {
-        let Some((id, p)) = parse_presence(v) else { return };
-        if Some(id) == self.me_id() {
-            return;
+    fn put_presence(&mut self, from: Option<Id>, v: &Value) {
+        if let Some((id, p)) = parse_presence(v).filter(|(id, _)| Some(*id) != self.me_id()) {
+            self.presences.put(id, from, v["processed_at_timestamp"].as_u64(), p);
         }
-        let old = self.presence_ts.get(&id).copied();
-        let ts = match v["processed_at_timestamp"].as_u64() {
-            Some(ts) if old.is_some_and(|old| ts <= old) => return,
-            Some(ts) => ts,
-            // Unstamped: it's live, so it applies (keeping the last stamp).
-            None => old.unwrap_or(0),
-        };
-        self.presence_ts.insert(id, ts);
-        self.presences.insert(id, p);
+    }
+
+    /// PRESENCES_REPLACE: all your friends' statuses.
+    pub fn presences_replace(&mut self, v: &Value) {
+        self.presences.forget(None);
+        for p in v.as_array().into_iter().flatten() {
+            self.presence_update(None, p);
+        }
     }
 
     /// `status_of`, but "mobile" when they're online only on their phone
@@ -3607,6 +3601,7 @@ impl Store {
         }
         if let Some(cm) = self.messages.get_mut(&channel) {
             cm.list.retain(|m| m.id != id);
+            cm.arrived.retain(|m| m.id != id);
         }
     }
 
@@ -3615,7 +3610,11 @@ impl Store {
     pub fn insert_message(&mut self, mut m: Message) -> bool {
         // Messages from channels that aren't open are dropped (and their
         // authors not remembered): on a big account that's most traffic.
-        if !self.messages.get(&m.channel_id).is_some_and(|cm| cm.loaded) {
+        let Some(cm) = self.messages.get_mut(&m.channel_id) else { return false };
+        if cm.loading && (!cm.loaded || cm.from_cache) {
+            cm.arrived.push(m.clone());
+        }
+        if !cm.loaded {
             return false;
         }
         self.keep_thread(&mut m);
@@ -3838,7 +3837,12 @@ impl Store {
         cm.error = None;
         cm.retry_at = None;
         cm.tries = 0;
+        let last = msgs.iter().map(|m| m.id).max();
         cm.list = merge_page(std::mem::take(&mut cm.list), msgs);
+        // (What isn't newer than the page and not in it has been deleted.)
+        for m in std::mem::take(&mut cm.arrived).into_iter().filter(|m| last.is_none_or(|l| m.id > l)) {
+            self.insert_message(m);
+        }
     }
 
     /// Name colour from the highest coloured role, like Discord.
@@ -5419,6 +5423,54 @@ mod tests {
         }));
         assert_eq!(store.members[&(Id(500), Id(1))].nick.as_deref(), Some("alice"));
         assert_eq!(store.members[&(Id(500), Id(2))].nick.as_deref(), Some("bobby"));
+    }
+
+    #[test]
+    fn a_message_that_comes_while_its_channel_loads_is_kept() {
+        let msg = |id: u64| Message { id: Id(id), channel_id: Id(10), ..Default::default() };
+        let ids = |store: &Store| store.messages[&Id(10)].list.iter().map(|m| m.id.0).collect::<Vec<_>>();
+        for from_disk in [false, true] {
+            let mut store = Store::default();
+            let cm = store.messages.entry(Id(10)).or_default();
+            (cm.loading, cm.loaded, cm.from_cache) = (true, from_disk, from_disk);
+            for id in [5, 7, 8] {
+                store.insert_message(msg(id));
+            }
+            store.remove_message(Id(10), Id(8));
+            // (The page was made after 5 had been deleted and before 7 was sent.)
+            store.add_page(Id(10), Page::Latest, vec![msg(6), msg(4)]);
+            assert_eq!(ids(&store), [4, 6, 7]);
+            store.insert_message(msg(9));
+            assert_eq!(ids(&store), [4, 6, 7, 9]);
+        }
+    }
+
+    /// Someone who went offline in one server and is online in another's
+    /// member list was shown as offline: the list's word counted for nothing
+    /// once a PRESENCE_UPDATE had come.
+    #[test]
+    fn a_member_list_tells_that_someone_is_back_online() {
+        let mut store = Store::default();
+        let presence = |status: &str, at: u64| json!({ "user": { "id": "1" }, "status": status, "activities": [], "client_status": {}, "processed_at_timestamp": at });
+        let list = |op: &str, status: &str, at: u64| {
+            let item = json!({ "member": { "user": { "id": "1", "username": "alice" }, "roles": [], "presence": presence(status, at) } });
+            json!({ "guild_id": "600", "id": "everyone", "member_count": 1, "online_count": 1,
+                "ops": [if op == "SYNC" { json!({ "op": "SYNC", "range": [0, 99], "items": [item] }) } else { json!({ "op": op, "index": 0, "item": item }) }] })
+        };
+        store.presence_update(Some(Id(500)), &presence("online", 5));
+        store.presence_update(Some(Id(500)), &presence("offline", 7));
+        assert_eq!(store.status_of(Id(1)), "offline");
+        store.member_list_update(&list("SYNC", "online", 9));
+        assert_eq!(store.status_of(Id(1)), "online");
+        store.member_list_update(&list("UPDATE", "idle", 11));
+        assert_eq!(store.status_of(Id(1)), "idle");
+        // A friend's status, all sent anew, and a server that's gone.
+        store.presences_replace(&json!([presence("dnd", 12)]));
+        assert_eq!(store.status_of(Id(1)), "dnd");
+        store.presences_replace(&json!([]));
+        assert_eq!(store.status_of(Id(1)), "idle");
+        store.remove_guild(Id(600));
+        assert_eq!(store.status_of(Id(1)), "offline");
     }
 
     #[test]

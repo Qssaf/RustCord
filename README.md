@@ -525,6 +525,9 @@ Still stuck? [Report it](https://github.com/VRonGitHub/RustCord/issues/new?templ
   messages (Tab in the message box) and Discord's shortcuts (Ctrl + / lists them)
 - Tabs and split view, as in Discord's new desktop app: Ctrl + T, Ctrl + W, Ctrl + Shift + T and
   the rest of its shortcuts, middle click, and Open in New Tab / Open in Split View in the menus
+- Discord's modifier clicks: Shift + click a name to mention them (chat, member list), the bell to
+  mute, a GIF to put it in the message box, a thread to open it in full, a pin's Jump to keep the
+  list open; Alt + click an emoji or sticker to favourite it, a message to mark it unread
 - Search results in Discord's tabs (Messages, Media, Links, Files, Pins)
 - Reporting messages, people and servers with Discord's own questions, and message requests with
   their Spam tab (Accept DM, Report Spam, Mark as Not Spam)

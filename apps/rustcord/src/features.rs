@@ -24,6 +24,8 @@ pub enum PickerTarget {
     React { channel: Id, msg: Id },
     /// A reaction to someone's custom status (it goes to your DM with them).
     StatusReact { user: Id, source: crate::ui::ReplySource, status: String },
+    /// The small window that answers a status, avatar or activity.
+    ProfileReply,
     Insert { channel: Id },
     /// The emoji beside one of the poll draft's answers.
     PollAnswer(usize),
@@ -84,7 +86,7 @@ impl PickerTarget {
             Self::React { channel, .. } | Self::CallReaction { channel } | Self::Insert { channel } | Self::Settings { channel, .. } => Some(*channel),
             Self::PollAnswer(_) => poll.map(|p| p.channel),
             Self::ForwardNote { channel } => *channel,
-            Self::StatusReact { .. } | Self::ProfileBio | Self::NewChannelName => None,
+            Self::StatusReact { .. } | Self::ProfileReply | Self::ProfileBio | Self::NewChannelName => None,
         }
     }
 }
@@ -494,6 +496,7 @@ pub struct EmojiPicker {
     pub burst: bool,
 }
 
+#[derive(Default)]
 pub struct ForwardState {
     /// Text to send instead of forwarding a message ("Share Profile": the
     /// profile's link).
@@ -510,7 +513,47 @@ pub struct ForwardState {
     pub only: Option<Id>,
     pub search: String,
     pub note: String,
-    pub target: Option<Id>,
+    /// Where it goes, the one ticked last first.
+    pub targets: Vec<Id>,
+    /// The search the list was last drawn for, and what was ticked then: that
+    /// comes first in the list.
+    pub listed: (String, Vec<Id>),
+}
+
+impl ForwardState {
+    /// How many places can be ticked: Discord's five. (A clip would be
+    /// uploaded once for each, so it goes to one.)
+    pub fn most(&self) -> usize {
+        if self.clip.is_some() {
+            1
+        } else {
+            5
+        }
+    }
+
+    /// A click on a place: ticks it, which ends the search, or unticks it.
+    pub fn toggle(&mut self, place: Id) {
+        if let Some(i) = self.targets.iter().position(|t| *t == place) {
+            self.targets.remove(i);
+            return;
+        }
+        if self.most() == 1 {
+            self.targets.clear();
+        }
+        if self.targets.len() < self.most() {
+            self.targets.insert(0, place);
+            self.search.clear();
+        }
+    }
+
+    /// The ticked places the list starts with: they move up only when the
+    /// search changes, not under the pointer.
+    pub fn first(&mut self) -> &[Id] {
+        if self.listed.0 != self.search {
+            self.listed = (self.search.clone(), self.targets.clone());
+        }
+        if self.search.is_empty() { &self.listed.1 } else { &[] }
+    }
 }
 
 /// The Forward dialog's optional message box (the emoji picker inserts at
@@ -562,6 +605,28 @@ pub struct ProfilePopout {
     pub opened_frame: u64,
     /// "Message @user" box at the bottom of the card.
     pub dm_draft: String,
+    pub from: Option<Opener>,
+}
+
+/// The name or avatar a profile card was opened from. As with Discord's
+/// popouts, a second click there closes the card and one elsewhere moves it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Opener {
+    pub id: egui::Id,
+    pub rect: egui::Rect,
+}
+
+impl Opener {
+    /// The widget clicked in this pass, or chosen with the keyboard.
+    fn clicked(ctx: &egui::Context) -> Option<Self> {
+        let id = ctx.interaction_snapshot(|s| s.clicked).or_else(|| ctx.memory(|m| m.focused()))?;
+        Some(Self { id, rect: ctx.read_response(id)?.rect })
+    }
+
+    /// (A row that got another id while its list changed is known by its place.)
+    fn is(&self, other: &Self) -> bool {
+        self.id == other.id || (self.rect.center() - other.rect.center()).length() < 1.0
+    }
 }
 
 /// The big profile window (click an avatar in a profile card): card on the
@@ -1633,6 +1698,18 @@ impl RustCord {
                     st.store(&ctx, id);
                 }
             }
+            (PickerTarget::ProfileReply, _) => {
+                let text = match &picked {
+                    PickedEmoji::Unicode(e) => e.clone(),
+                    PickedEmoji::Custom { id, name, animated } => format!("<{}:{name}:{id}>", if *animated { "a" } else { "" }),
+                };
+                let (ctx, id) = (self.ctx.clone(), crate::ui::profile_reply::text_id());
+                if let Some(r) = self.profile_reply.as_mut() {
+                    r.picked = ctx.cumulative_pass_nr();
+                    crate::ui::insert_at_caret(&ctx, id, &mut r.text, &text, 2000);
+                    ctx.memory_mut(|m| m.request_focus(id));
+                }
+            }
             (PickerTarget::NewChannelName, PickedEmoji::Unicode(e)) => {
                 let ctx = self.ctx.clone();
                 if let Some(ServerDialog::CreateChannel { name, .. }) = self.server_dialog.as_mut() {
@@ -1676,6 +1753,14 @@ impl RustCord {
         if !keep_open {
             self.emoji_picker = None;
         }
+    }
+
+    /// [`Self::insert_into_composer`], with a space before it where a word ends.
+    pub(crate) fn insert_word(&mut self, channel: Id, text: &str) {
+        let caret = egui::TextEdit::load_state(&self.ctx, egui::Id::new(("composer", channel.0))).and_then(|s| s.cursor.char_range()).map(|r| r.primary.index);
+        let draft = self.drafts.get(&channel).map_or("", String::as_str);
+        let apart = word_ends_at(draft, caret);
+        self.insert_into_composer(channel, &if apart { format!(" {text}") } else { text.to_string() });
     }
 
     /// Writes `text` where the channel's message box (or the command being
@@ -1936,41 +2021,43 @@ impl RustCord {
     // ---- message actions --------------------------------------------------
 
     pub fn start_forward(&mut self, channel: Id, msg: Id) {
-        self.forward = Some(ForwardState { clip: None, share: None, theme: None, card: None, channel, msg, only: None, search: String::new(), note: String::new(), target: None });
+        self.forward = Some(ForwardState { channel, msg, ..Default::default() });
     }
 
     /// The media viewer's Forward: one picture of a message (Discord's
     /// `forward_only.attachment_ids`).
     pub fn start_forward_attachment(&mut self, channel: Id, msg: Id, attachment: Id) {
-        self.forward = Some(ForwardState { clip: None, share: None, theme: None, card: None, channel, msg, only: Some(attachment), search: String::new(), note: String::new(), target: None });
+        self.forward = Some(ForwardState { channel, msg, only: Some(attachment), ..Default::default() });
     }
 
     /// "Share Profile": pick where their profile link goes.
     pub fn start_share(&mut self, link: String) {
-        self.forward = Some(ForwardState { clip: None, share: Some(link), theme: None, card: None, channel: Id(0), msg: Id(0), only: None, search: String::new(), note: String::new(), target: None });
+        self.forward = Some(ForwardState { share: Some(link), ..Default::default() });
     }
 
     /// "Share custom theme": pick where it goes.
     pub(crate) fn start_theme_share(&mut self, theme: discord::model::SharedTheme) {
-        self.forward = Some(ForwardState { clip: None, share: None, theme: Some(theme), card: None, channel: Id(0), msg: Id(0), only: None, search: String::new(), note: String::new(), target: None });
+        self.forward = Some(ForwardState { theme: Some(theme), ..Default::default() });
     }
 
     /// "Share Clip": pick where it goes.
     pub(crate) fn start_clip_share(&mut self, clip: crate::ui::clips::Clip) {
-        self.forward = Some(ForwardState { clip: Some(clip), share: None, theme: None, card: None, channel: Id(0), msg: Id(0), only: None, search: String::new(), note: String::new(), target: None });
+        self.forward = Some(ForwardState { clip: Some(clip), ..Default::default() });
     }
 
     /// Share a Checkpoint card: pick where it goes.
     pub(crate) fn start_checkpoint_share(&mut self, kind: u8) {
-        self.forward = Some(ForwardState { clip: None, share: None, theme: None, card: Some(kind), channel: Id(0), msg: Id(0), only: None, search: String::new(), note: String::new(), target: None });
+        self.forward = Some(ForwardState { card: Some(kind), ..Default::default() });
     }
 
     pub fn send_forward(&mut self) {
         let Some(f) = self.forward.take() else { return };
-        let Some(target) = f.target else { return };
+        let Some(target) = f.targets.first().copied() else { return };
         if let Some(kind) = f.card {
             // (The toast waits for Discord's answer.)
-            self.share_checkpoint(target, kind, &f.note);
+            for target in &f.targets {
+                self.share_checkpoint(*target, kind, &f.note);
+            }
             return;
         }
         let guild_id = self.store.channels.get(&f.channel).and_then(|c| c.guild_id);
@@ -2004,28 +2091,37 @@ impl RustCord {
         }
         if let Some(theme) = f.theme {
             // (The note is the theme's own message, not one after it.)
-            let mut message = OutgoingMessage { channel_id: target, content: f.note.trim().to_string(), nonce: nonce(), shared_client_theme: Some(theme), location: Some("share_modal"), ..Default::default() };
-            if self.rencord.before_send(&mut message) {
-                self.backend.send(Command::Send(message));
+            for target in &f.targets {
+                let mut message = OutgoingMessage { channel_id: *target, content: f.note.trim().to_string(), nonce: nonce(), shared_client_theme: Some(theme.clone()), location: Some("share_modal"), ..Default::default() };
+                if self.rencord.before_send(&mut message) {
+                    self.backend.send(Command::Send(message));
+                }
             }
             self.notify_plugin_failure();
             return;
         }
-        let message = match &f.share {
-            Some(text) => OutgoingMessage { channel_id: target, content: text.clone(), nonce: nonce(), location: Some("share_modal"), ..Default::default() },
-            None => OutgoingMessage {
-                channel_id: target,
-                nonce: nonce(),
-                message_reference: Some(MessageReference { kind: 1, message_id: f.msg, channel_id: f.channel, guild_id, forward_only: f.only.map(|a| ForwardOnly { attachment_ids: vec![a] }) }),
-                location: Some("forwarding"),
-                ..Default::default()
-            },
-        };
-        self.backend.send(Command::Send(message));
-        if !f.note.trim().is_empty() {
-            let mut note = OutgoingMessage { channel_id: target, content: f.note.trim().to_string(), nonce: nonce(), location: Some("forwarding"), ..Default::default() };
-            if self.rencord.before_send(&mut note) {
-                self.backend.send(Command::Send(note));
+        // (Sent to one place, you go there, as in Discord.)
+        if let ([only], None) = (&f.targets[..], &f.share) {
+            self.current_guild = self.store.channels.get(only).and_then(|c| c.guild_id);
+            self.select_channel(Some(*only));
+        }
+        for target in &f.targets {
+            let message = match &f.share {
+                Some(text) => OutgoingMessage { channel_id: *target, content: text.clone(), nonce: nonce(), location: Some("share_modal"), ..Default::default() },
+                None => OutgoingMessage {
+                    channel_id: *target,
+                    nonce: nonce(),
+                    message_reference: Some(MessageReference { kind: 1, message_id: f.msg, channel_id: f.channel, guild_id, forward_only: f.only.map(|a| ForwardOnly { attachment_ids: vec![a] }) }),
+                    location: Some("forwarding"),
+                    ..Default::default()
+                },
+            };
+            self.backend.send(Command::Send(message));
+            if !f.note.trim().is_empty() {
+                let mut note = OutgoingMessage { channel_id: *target, content: f.note.trim().to_string(), nonce: nonce(), location: Some("forwarding"), ..Default::default() };
+                if self.rencord.before_send(&mut note) {
+                    self.backend.send(Command::Send(note));
+                }
             }
         }
         self.toast_success(crate::i18n::tr("Message forwarded!"));
@@ -2406,15 +2502,36 @@ impl RustCord {
 
     // ---- profiles ---------------------------------------------------------
 
+    /// A click on someone: their card, or away with it if it was opened there.
     pub fn open_profile(&mut self, user: User, guild: Option<Id>, pos: Pos2) {
+        let from = Opener::clicked(&self.ctx);
+        self.toggle_profile(user, guild, pos, from);
+    }
+
+    pub fn toggle_profile(&mut self, user: User, guild: Option<Id>, pos: Pos2, from: Option<Opener>) {
+        // (The click may have closed it already, in this same pass.)
+        let was = match &self.profile {
+            Some(p) => p.from.map(|o| (p.user.id, o)),
+            None => self.profile_closed.filter(|c| c.0 == self.frame()).map(|c| (c.1, c.2)),
+        };
+        if was.zip(from).is_some_and(|((who, opener), from)| who == user.id && opener.is(&from)) {
+            self.profile = None;
+            return;
+        }
+        self.show_profile(user, guild, pos);
+        if let Some(p) = &mut self.profile {
+            p.from = from;
+        }
+    }
+
+    /// Their card, from a menu: never closed by the same choice.
+    pub fn show_profile(&mut self, user: User, guild: Option<Id>, pos: Pos2) {
         if self.profiles.get(&(user.id, guild)).is_some_and(Result::is_err) {
             self.profiles.remove(&(user.id, guild));
             self.profile_requested.remove(&(user.id, guild));
         }
         self.want_profile(user.id, guild, ProfileView::Card);
-        // (A reply to their status left unfinished last time is forgotten.)
-        self.ctx.data_mut(|d| d.remove::<String>(egui::Id::new(("status_reply", user.id.0))));
-        self.profile = Some(ProfilePopout { user, guild, pos, opened_frame: self.frame(), dm_draft: String::new() });
+        self.profile = Some(ProfilePopout { user, guild, pos, opened_frame: self.frame(), dm_draft: String::new(), from: None });
     }
 
     // ---- GIFs ---------------------------------------------------------------
@@ -2505,6 +2622,15 @@ impl RustCord {
         self.send_message(channel, url);
     }
 
+    /// Put a GIF's link into the message box, to send it with some words.
+    pub fn insert_gif(&mut self, url: &str) {
+        let Some(channel) = self.gif_picker.as_ref().map(|g| g.channel) else { return };
+        self.close_expression();
+        self.close_gif_picker();
+        self.insert_word(channel, &format!("{url} "));
+        self.compose.focus_composer = true;
+    }
+
     /// Close the GIF picker and give back what its tiles decoded: their
     /// clips' frames and their stills (the files stay in the disk cache, so
     /// opening it again costs a decode, not a download).
@@ -2586,6 +2712,11 @@ impl RustCord {
             }
         }
     }
+}
+
+/// Whether `text` has a word right before the caret (or its end, without one).
+fn word_ends_at(text: &str, caret: Option<usize>) -> bool {
+    text.chars().take(caret.unwrap_or(usize::MAX)).last().is_some_and(|c| !c.is_whitespace())
 }
 
 /// The expression picker's tabs, in Discord's order.
@@ -2687,7 +2818,7 @@ impl RustCord {
 
 #[cfg(test)]
 mod tests {
-    use super::merge_changed;
+    use super::{merge_changed, word_ends_at, Id};
     use super::PendingUpload;
 
     /// The change log is for an update: a first install has seen it, settings
@@ -2732,6 +2863,38 @@ mod tests {
         }
     }
     use serde_json::json;
+
+    #[test]
+    fn a_message_is_forwarded_to_up_to_five_places() {
+        let mut f = super::ForwardState { msg: Id(1), ..Default::default() };
+        for place in 10..14 {
+            f.toggle(Id(place));
+        }
+        assert_eq!(f.targets, [13, 12, 11, 10].map(Id));
+        f.toggle(Id(12));
+        assert_eq!(f.targets, [13, 11, 10].map(Id), "clicked again: unticked");
+        // Ticking ends the search, and what's ticked then comes first.
+        assert!(f.first().is_empty(), "nothing moves under the pointer");
+        f.search = "crab".into();
+        assert!(f.first().is_empty(), "a search lists what it finds");
+        f.toggle(Id(20));
+        assert_eq!(f.search, "");
+        assert_eq!(f.first(), [20, 13, 11, 10].map(Id));
+        f.toggle(Id(21));
+        f.toggle(Id(22));
+        assert_eq!(f.targets.len(), 5, "no sixth");
+        assert!(!f.targets.contains(&Id(22)));
+    }
+
+    #[test]
+    fn what_is_inserted_is_set_apart_from_the_word_before_the_caret() {
+        assert!(!word_ends_at("", None));
+        assert!(word_ends_at("hey", None));
+        assert!(!word_ends_at("hey ", None));
+        assert!(word_ends_at("hey you", Some(3)));
+        assert!(!word_ends_at("hey you", Some(4)));
+        assert!(!word_ends_at("hey", Some(0)));
+    }
 
     #[test]
     fn typing_animation_keeps_keyboard_zoom() {

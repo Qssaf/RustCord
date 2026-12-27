@@ -28,6 +28,7 @@ mod social_watch;
 mod tabs;
 mod tray;
 mod read_markers;
+mod statuses;
 mod typing_signal;
 mod voice_call;
 mod voice_message;

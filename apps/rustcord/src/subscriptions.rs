@@ -5,6 +5,7 @@
 
 use discord::model::Id;
 use serde_json::{json, Map, Value};
+use std::time::{Duration, Instant};
 
 /// Rows of a member list, a hundred at a time (first and last included).
 pub type Rows = Vec<[usize; 2]>;
@@ -18,6 +19,9 @@ const PARTS: usize = 3;
 /// Member lists of channels, and of threads, that stay asked for per server.
 const CHANNELS: usize = 5;
 const THREADS: usize = 3;
+
+/// Someone whose card closed stays asked for this long: it may open again.
+const LINGER: Duration = Duration::from_secs(60);
 
 /// One message to the gateway holds about this many bytes at most.
 const MESSAGE: usize = 3500;
@@ -37,9 +41,15 @@ struct Server {
     /// Those opened last come first.
     channels: Vec<(Id, Rows)>,
     thread_lists: Vec<Id>,
+    /// People asked for by name, and since when nothing on screen needs them.
+    members: Vec<(Id, Option<Instant>)>,
 }
 
 impl Server {
+    fn members(&self) -> Value {
+        json!(self.members.iter().map(|(u, _)| u.to_string()).collect::<Vec<_>>())
+    }
+
     fn channels(&self) -> Value {
         Value::Object(self.channels.iter().map(|(c, rows)| (c.to_string(), json!(rows))).collect())
     }
@@ -53,11 +63,12 @@ impl Server {
         self.events = false;
         self.channels.clear();
         self.thread_lists.clear();
+        self.members.retain(|(_, closed)| closed.is_none());
     }
 
     fn whole(&self) -> Value {
         json!({
-            "typing": self.events, "threads": self.threads, "activities": self.events, "members": [], "member_updates": false,
+            "typing": self.events, "threads": self.threads, "activities": self.events, "members": self.members(), "member_updates": false,
             "channels": self.channels(), "thread_member_lists": self.thread_lists(),
         })
     }
@@ -73,7 +84,7 @@ pub struct Subscriptions {
 impl Subscriptions {
     fn server(&mut self, id: Id) -> &mut Server {
         let at = self.servers.iter().position(|s| s.id == id).unwrap_or_else(|| {
-            self.servers.push(Server { id, events: false, threads: false, channels: Vec::new(), thread_lists: Vec::new() });
+            self.servers.push(Server { id, events: false, threads: false, channels: Vec::new(), thread_lists: Vec::new(), members: Vec::new() });
             self.servers.len() - 1
         });
         &mut self.servers[at]
@@ -143,6 +154,36 @@ impl Subscriptions {
         let at = s.thread_lists.iter().position(|t| *t == thread)?;
         s.thread_lists.remove(at);
         Some(message([(server, json!({ "thread_member_lists": s.thread_lists() }))]))
+    }
+
+    /// The people whose cards are on screen, each in a server: Discord sends
+    /// the status of someone outside the loaded part of a member list only
+    /// when asked for them.
+    pub fn people(&mut self, shown: &[(Id, Id)], now: Instant) -> Option<Value> {
+        let mut changed: Vec<Id> = Vec::new();
+        for (server, user) in shown {
+            let s = self.server(*server);
+            match s.members.iter_mut().find(|(u, _)| u == user) {
+                Some((_, closed)) => *closed = None,
+                None => {
+                    s.members.push((*user, None));
+                    changed.push(*server);
+                }
+            }
+        }
+        for s in &mut self.servers {
+            let before = s.members.len();
+            for (user, closed) in &mut s.members {
+                if closed.is_none() && !shown.contains(&(s.id, *user)) {
+                    *closed = Some(now);
+                }
+            }
+            s.members.retain(|(_, closed)| closed.is_none_or(|at| now.duration_since(at) < LINGER));
+            if s.members.len() != before {
+                changed.push(s.id);
+            }
+        }
+        (!changed.is_empty()).then(|| message(self.servers.iter().filter(|s| changed.contains(&s.id)).map(|s| (s.id, json!({ "members": s.members() })))))
     }
 
     /// You left a server, or it's gone.
@@ -257,6 +298,25 @@ mod tests {
         assert_eq!(body(s.open(A, Some(List::Thread(Id(7))))), r#"{"10":{"thread_member_lists":["7"]}}"#);
         assert_eq!(body(s.close_thread(A, Id(7))), r#"{"10":{"thread_member_lists":[]}}"#);
         assert_eq!(s.close_thread(A, Id(7)), None);
+    }
+
+    #[test]
+    fn someone_whose_card_is_open_is_asked_for_and_a_minute_longer() {
+        let mut s = Subscriptions::default();
+        let start = Instant::now();
+        let after = |secs: u64| start + Duration::from_secs(secs);
+        assert_eq!(s.people(&[], start), None);
+        assert_eq!(body(s.people(&[(A, Id(1))], start)), r#"{"10":{"members":["1"]}}"#);
+        assert_eq!(s.people(&[(A, Id(1))], after(500)), None, "still open");
+        assert_eq!(body(s.people(&[(B, Id(2))], after(501))), r#"{"20":{"members":["2"]}}"#);
+        // Opened again within the minute: nothing to tell.
+        assert_eq!(s.people(&[(A, Id(1))], after(530)), None);
+        assert_eq!(s.people(&[], after(531)), None);
+        assert_eq!(body(s.people(&[], after(590))), r#"{"20":{"members":[]}}"#);
+        // (The server they're in needn't be open; a reconnect asks again.)
+        assert!(!body(s.again(&[], false).pop()).contains(r#""1""#));
+        s.people(&[(A, Id(1))], after(600));
+        assert!(body(s.again(&[A], true).pop()).contains(r#""members":["1"]"#));
     }
 
     #[test]

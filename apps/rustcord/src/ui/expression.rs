@@ -1218,7 +1218,7 @@ fn spinner_in(ui: &mut Ui, rect: Rect) {
 
 /// Unicode emoji name ("thumbsup"), for Frequently Used.
 fn unicode_name(e: &str) -> &'static str {
-    CATEGORIES.iter().flat_map(|(_, items)| items.iter()).find(|(emoji, _)| *emoji == e).map(|(_, n)| *n).unwrap_or("")
+    CATEGORIES.iter().flat_map(|(_, items)| items.iter()).find(|(emoji, _)| emoji.trim_end_matches('\u{FE0F}') == e.trim_end_matches('\u{FE0F}')).map(|(_, n)| *n).unwrap_or("")
 }
 
 /// Whether other servers' stickers may be sent: with Nitro or Nitro Basic,
@@ -1397,6 +1397,8 @@ impl RustCord {
                         self.compose.frecency = Some(f);
                         self.replay_pending_emoji();
                     }
+                    // (The demo's answer is empty: what you changed stays.)
+                    _ if self.demo => {}
                     _ => {
                         self.frecency_reconnected();
                         self.want_frecency();
@@ -1664,7 +1666,12 @@ impl RustCord {
                     let body = gif_select_body(&id, q);
                     self.api("gifs:select", Method::POST, "/gifs/select", Some(body));
                 }
-                self.send_gif(url);
+                // (With Shift it goes into the message box instead.)
+                if self.ctx.input(|i| i.modifiers.shift) {
+                    self.insert_gif(&url);
+                } else {
+                    self.send_gif(url);
+                }
             }
             Some(GifAction::Favourite(gif)) => self.toggle_favorite_gif(gif),
             Some(GifAction::Page(next)) => {
@@ -1941,6 +1948,7 @@ impl RustCord {
                 let lock = locked(s);
                 let resp = ui.interact(cell, mem.with(("cell", si, i)), Sense::click());
                 super::expression_favorites::context_click(&resp, || super::expression_favorites::FavTarget::Sticker(s.id));
+                let starred = super::expression_favorites::alt_click(&resp, || super::expression_favorites::FavTarget::Sticker(s.id));
                 let hot = resp.hovered();
                 if hot {
                     hovered = Some(s.id);
@@ -1952,7 +1960,7 @@ impl RustCord {
                 // Discord's picker plays a sticker while it's hovered (unless
                 // sticker animation is off).
                 paint_sticker(ui, inner, s.id, s.format, hot && animate, lock.then(|| crate::style::rgba(255, 255, 255, 90)));
-                if resp.on_hover_cursor(if lock { CursorIcon::NotAllowed } else { CursorIcon::PointingHand }).clicked() && !lock {
+                if resp.on_hover_cursor(if lock { CursorIcon::NotAllowed } else { CursorIcon::PointingHand }).clicked() && !lock && !starred {
                     send = Some(s.id);
                 }
             });
@@ -2303,6 +2311,7 @@ impl RustCord {
                 // (Locked ones too: they can still be favourited.)
                 let resp = ui.interact(cell, mem.with(("cell", si, i)), Sense::click());
                 super::expression_favorites::context_click(&resp, || e.favorite_target());
+                let starred = super::expression_favorites::alt_click(&resp, || e.favorite_target());
                 let mut uri = e.still();
                 if resp.hovered() {
                     ui.painter().rect_filled(cell, 4.0, t.bg_hover);
@@ -2324,7 +2333,7 @@ impl RustCord {
                     ui.painter().rect_filled(pic, 2.0, Color32::from_black_alpha(153));
                     ui.painter().text(pic.center(), Align2::CENTER_CENTER, icon::LOCK, icon_font(16.0), t.interactive_normal);
                     resp.on_hover_cursor(CursorIcon::NotAllowed);
-                } else if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                } else if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() && !starred {
                     picked = Some((e.picked(), ui.input(|i| i.modifiers.shift)));
                 }
             });
@@ -2395,6 +2404,13 @@ impl RustCord {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_frequent_emoji_has_its_name_however_it_is_spelt() {
+        assert_eq!(super::unicode_name("\u{1F44D}"), "thumbsup");
+        assert_eq!(super::unicode_name("\u{1F44D}\u{FE0F}"), "thumbsup");
+        assert_eq!(super::unicode_name("x"), "");
+    }
+
     #[test]
     fn a_picked_gif_is_reported_as_discord_writes_it() {
         let gif = <Gif as serde::Deserialize>::deserialize(serde_json::json!({ "id": "123", "url": "u" })).unwrap();

@@ -1231,7 +1231,7 @@ impl RustCord {
                     let gid = place_guild;
                     let user = if Some(uid) == me { self.store.me.clone() } else { self.store.users.get(&uid).cloned() };
                     if let Some(u) = user {
-                        self.open_profile(u, gid, menu.anchor.min);
+                        self.show_profile(u, gid, menu.anchor.min);
                     }
                     close = true;
                 }
