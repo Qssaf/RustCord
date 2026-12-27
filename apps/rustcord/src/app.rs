@@ -882,9 +882,6 @@ pub struct RustCord {
     badge_at: Option<Instant>,
     /// The window had a taskbar button when the badge was last looked at.
     badge_button: bool,
-    /// Something is unread, as the badge counts it (also while the window,
-    /// in the tray, has no button for the badge).
-    anything_unread: bool,
     /// What the tray icon and its menu show.
     tray_state: crate::tray::TrayState,
     /// Rencord's RelationshipNotifier: what you had when last looked at.
@@ -1500,7 +1497,6 @@ impl RustCord {
             badge: crate::tray::Badge::None,
             badge_at: None,
             badge_button: false,
-            anything_unread: false,
             tray_state: Default::default(),
             social: Default::default(),
             device_theme_at: None,
@@ -2254,6 +2250,20 @@ impl RustCord {
         self.theme_editor = None;
         self.board = Default::default();
         self.quest_video = None;
+        // What waited for a yes, an answer or its turn: with the next account
+        // it would go out as that one, or wait for good.
+        self.fake_nitro_ask = None;
+        self.voice_messages = Default::default();
+        self.profile_invites.clear();
+        self.profile_editor = Default::default();
+        self.profile_reply = None;
+        self.account_edit = Default::default();
+        self.notify_undo.clear();
+        self.unconfirmed.clear();
+        self.listen_along = None;
+        self.guild_pages = Default::default();
+        self.applications = Default::default();
+        self.friend_list_menu = None;
         self.ctx.data_mut(|d| {
             d.remove_temp::<bool>(egui::Id::new("friends_clear_confirm"));
             d.remove_temp::<(usize, egui::Pos2, u64)>(egui::Id::new("pin_category_menu_state"));
@@ -2500,7 +2510,9 @@ impl RustCord {
         let idle = |e: &E| matches!(e, E::PointerMoved(_) | E::MouseMoved(_) | E::PointerGone | E::MouseWheel { .. });
         let busy = arrived || ctx.input(|i| i.pointer.any_down() || !i.events.iter().all(idle));
         let (was_busy, at) = self.store_noted;
-        if busy || was_busy || at.elapsed() > Duration::from_millis(500) {
+        let on_screen = [self.current_channel, self.split_thread(), self.voice.as_ref().map(|v| v.channel)];
+        let moved = std::mem::replace(&mut self.store.on_screen, on_screen) != on_screen;
+        if busy || was_busy || moved || at.elapsed() > Duration::from_millis(500) {
             self.store.version += 1;
             self.store_noted = (busy, Instant::now());
         }
@@ -3031,19 +3043,16 @@ impl RustCord {
                     self.current_guild = None;
                     self.select_channel(Some(id));
                     let recipient = self.store.channels.get(&id).and_then(|c| c.recipients.first()).map(|u| u.id);
-                    if let Some((user, text, from)) = self.pending_dm.take() {
-                        if Some(user) == recipient {
-                            self.ensure_loaded(id);
-                            self.send_message_from(id, text, from);
-                        }
+                    // (Another DM asked for before this one leaves it waiting.)
+                    if let Some((_, text, from)) = self.pending_dm.take_if(|(user, ..)| Some(*user) == recipient) {
+                        self.ensure_loaded(id);
+                        self.send_message_from(id, text, from);
                     }
-                    if let Some((user, video)) = self.pending_dm_call.take() {
-                        if Some(user) == recipient {
-                            if video {
-                                self.start_dm_video_call(id);
-                            } else {
-                                self.start_dm_call(id);
-                            }
+                    if let Some((_, video)) = self.pending_dm_call.take_if(|(user, _)| Some(*user) == recipient) {
+                        if video {
+                            self.start_dm_video_call(id);
+                        } else {
+                            self.start_dm_call(id);
                         }
                     }
                 }
@@ -3351,9 +3360,13 @@ impl RustCord {
             "CHANNEL_RECIPIENT_REMOVE" => self.store.group_recipient(&d, false),
             "CHANNEL_DELETE" | "THREAD_DELETE" => {
                 if let Some(id) = Id::from_value(&d["id"]) {
-                    self.thread_ended(id);
-                    self.recent_mentions.retain(|m| m.channel_id != id);
-                    self.remove_channel_and_navigate(id, Id::from_value(&d["parent_id"]));
+                    // (Its threads go too; Discord doesn't name them.)
+                    let parent = Id::from_value(&d["parent_id"]);
+                    for (gone, parent) in self.store.threads_of(id).into_iter().map(|t| (t, Some(id))).chain([(id, parent)]) {
+                        self.thread_ended(gone);
+                        self.recent_mentions.retain(|m| m.channel_id != gone);
+                        self.remove_channel_and_navigate(gone, parent);
+                    }
                 }
                 if name == "CHANNEL_DELETE" {
                     if d["guild_id"].is_null() { self.history_contacts(false); }
@@ -3559,7 +3572,7 @@ impl RustCord {
                     // Your own messages never make a channel unread.
                     self.store.mark_read(channel);
                 } else if pings {
-                    self.store.read_states.entry(channel).or_default().mentions += 1;
+                    self.store.pinged(channel, new_id);
                 }
                 if let Some((guild, who, text, avatar)) = alert {
                     self.message_alert(guild, channel, author, &who, &text, avatar, suppress_sound);
@@ -5469,7 +5482,10 @@ impl RustCord {
             self.reply.as_ref().filter(|r| r.channel == channel).cloned()
         } else {
             self.start_slowmode(channel);
-            self.reply.take().filter(|r| r.channel == channel)
+            // (Nor does a message from elsewhere answer, or end, the reply
+            // you began in the message box.)
+            let from_elsewhere = self.sent_from.is_some();
+            self.reply.take_if(|r| r.channel == channel && !from_elsewhere)
         };
         let mut out = OutgoingMessage {
             channel_id: channel,
@@ -6291,7 +6307,7 @@ impl RustCord {
         if muted || self.store.my_status == "dnd" || self.prefs.quiet.now() {
             return;
         }
-        let reading = self.screen == Screen::Main && self.current_channel == Some(channel) && self.ctx.input(|i| i.focused) && !self.onboarding_covers_chat();
+        let reading = self.screen == Screen::Main && self.chat_shown(channel) && self.ctx.input(|i| i.focused) && !self.onboarding_covers_chat();
         let sound = if reading { self.prefs.sound_current_channel } else { self.prefs.sound_message };
         if sound && !suppress_sound && self.prefs.sounds_allowed() {
             self.message_sound(guild, channel, author, reading);
@@ -6357,8 +6373,8 @@ impl RustCord {
     /// Notifications → Badges): your mentions and DMs counted, else a dot for
     /// unread messages. Looked at once a second.
     fn update_badge(&mut self) {
-        // (Windows needs the window's handle for it; the Dock doesn't.)
-        let window_known = self.hwnd != 0 || cfg!(target_os = "macos");
+        // (Windows needs the window's handle for it, the Dock doesn't.)
+        let window_known = self.hwnd != 0 || !cfg!(windows);
         if !window_known || self.badge_at.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
             return;
         }
@@ -6376,7 +6392,6 @@ impl RustCord {
                 Badge::None
             }
         };
-        self.anything_unread = badge != Badge::None;
         // Windows drops the badge when there's no button for it: set on the
         // first frame (the window isn't shown yet), in the tray, or when
         // Explorer restarts. It's set again once the button is back.
@@ -6390,8 +6405,9 @@ impl RustCord {
     }
 
     /// The tray icon and its menu (Windows), as Discord's: how you are in
-    /// the call you're in, else whether anything is unread. Handed to the
-    /// tray only when that changes; its few icons are made once.
+    /// the call you're in, else whether you have a ping (Discord's dot is for
+    /// any unread message, which in many servers never goes out). Handed to
+    /// the tray only when that changes; its few icons are made once.
     fn update_tray(&mut self) {
         if !cfg!(any(windows, target_os = "linux")) {
             return;
@@ -6401,7 +6417,8 @@ impl RustCord {
             crate::tray::CallState { muted: self.self_mute || self.self_deaf, deafened: self.self_deaf, server_muted, server_deafened }
         });
         let speaking = call.is_some() && self.store.me_id().is_some_and(|me| self.is_speaking(me));
-        let state = crate::tray::TrayState { call, speaking, unread: self.anything_unread };
+        let pinged = self.prefs.unread_badge && self.screen == Screen::Main && self.store.any_ping();
+        let state = crate::tray::TrayState { call, speaking, pinged };
         if state != self.tray_state {
             self.tray_state = state;
             crate::tray::set_tray_state(state);

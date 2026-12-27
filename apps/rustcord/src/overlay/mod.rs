@@ -542,10 +542,11 @@ impl RustCord {
         }
         let content = self.expand_shortcodes(&text, channel);
         let content = self.resolve_mentions(&content, channel);
-        // (An overlay reply goes now, whatever time the message box has set.)
-        let held = self.compose.schedule.take();
+        // (An overlay reply goes now, whatever time the message box has set,
+        // and a reply begun there stays there.)
+        let held = (self.compose.schedule.take(), self.reply.take());
         self.send_prepared(channel, content, Some(Vec::new()), None);
-        self.compose.schedule = held;
+        (self.compose.schedule, self.reply) = held;
     }
 
     /// Opens a channel in RustCord's window (the overlay locks).

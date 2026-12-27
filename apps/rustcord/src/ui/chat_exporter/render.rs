@@ -199,6 +199,62 @@ fn forwarded_snapshot(msg: &Value) -> Option<&Value> {
     msg.get("message_snapshots")?.as_array()?.first()?.get("message")
 }
 
+/// The message to show: a thread's first one (type 21) is empty and only
+/// points at the message the thread was started from.
+fn shown(msg: &Value) -> &Value {
+    let starter = msg["type"].as_u64() == Some(21);
+    msg.get("referenced_message").filter(|m| starter && m.is_object()).unwrap_or(msg)
+}
+
+/// A piece of a message built from components.
+enum Piece<'a> {
+    Text(&'a str),
+    Media(&'a str),
+    File(&'a str),
+}
+
+fn component_pieces<'a>(components: &'a Value, out: &mut Vec<Piece<'a>>) {
+    for c in components.as_array().into_iter().flatten() {
+        match c["type"].as_u64() {
+            Some(10) => out.extend(c["content"].as_str().map(Piece::Text)),
+            Some(12) => out.extend(c["items"].as_array().into_iter().flatten().filter_map(|i| i["media"]["url"].as_str()).map(Piece::Media)),
+            Some(13) => out.extend(c["file"]["url"].as_str().map(Piece::File)),
+            _ => {}
+        }
+        component_pieces(&c["components"], out);
+        if let Some(url) = c["accessory"]["media"]["url"].as_str() {
+            out.push(Piece::Media(url));
+        }
+    }
+}
+
+fn poll_text(msg: &Value) -> Option<String> {
+    let poll = msg.get("poll").filter(|p| p.is_object())?;
+    let answers: Vec<&str> = poll["answers"].as_array().into_iter().flatten().filter_map(|a| a["poll_media"]["text"].as_str()).collect();
+    Some(format!("[Poll] {} ({})", str_field(&poll["question"], "text"), answers.join(" / ")))
+}
+
+/// What a message says beside its text, for the formats without a layout: a
+/// bot's embeds and components, and a poll. (Not a link's preview: those are
+/// the page's words, not the sender's.)
+fn extra_text(msg: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    for e in msg["embeds"].as_array().into_iter().flatten().filter(|e| e["type"].as_str().is_none_or(|t| t == "rich")) {
+        let mut lines: Vec<String> = [&e["author"]["name"], &e["title"], &e["description"]].into_iter().filter_map(Value::as_str).map(String::from).collect();
+        lines.extend(e["fields"].as_array().into_iter().flatten().map(|f| format!("{}: {}", str_field(f, "name"), str_field(f, "value"))));
+        lines.extend(e["footer"]["text"].as_str().map(String::from));
+        lines.extend(e["image"]["url"].as_str().map(String::from));
+        if !lines.is_empty() {
+            out.push(format!("[Embed] {}", lines.join("\n")));
+        }
+    }
+    let mut pieces = Vec::new();
+    component_pieces(&msg["components"], &mut pieces);
+    out.extend(pieces.into_iter().map(|(Piece::Text(s) | Piece::Media(s) | Piece::File(s))| s.to_owned()));
+    out.extend(poll_text(msg));
+    out
+}
+
 fn wrap_style(mut html: String, s: &Style) -> String {
     if s.code {
         html = format!("<code>{html}</code>");
@@ -412,6 +468,10 @@ fn render_embeds_html(msg: &Value, names: &ExportNames, out: &mut String) {
             .map(|c| format!(" style=\"border-left-color:#{:06x}\"", c & 0xff_ffff))
             .unwrap_or_default();
         let _ = write!(out, "<div class=\"embed\"{color}>");
+        let author = str_field(&e["author"], "name");
+        if !author.is_empty() {
+            let _ = write!(out, "<div class=\"md-sub\">{}</div>", esc_html(author));
+        }
         let title = str_field(e, "title");
         if !title.is_empty() {
             if let Some(u) = safe_url(str_field(e, "url")) {
@@ -423,6 +483,9 @@ fn render_embeds_html(msg: &Value, names: &ExportNames, out: &mut String) {
         let desc = str_field(e, "description");
         if !desc.is_empty() {
             out.push_str(&render_markdown_html(desc, msg, names));
+        }
+        for f in e["fields"].as_array().into_iter().flatten() {
+            let _ = write!(out, "<div class=\"embed-title\">{}</div>{}", esc_html(str_field(f, "name")), render_markdown_html(str_field(f, "value"), msg, names));
         }
         let kind = str_field(e, "type");
         if let Some(video_url) = e.get("video").and_then(|v| v.get("url")).and_then(Value::as_str).and_then(safe_url) {
@@ -437,11 +500,38 @@ fn render_embeds_html(msg: &Value, names: &ExportNames, out: &mut String) {
         } else if let Some(thumb) = e.get("thumbnail").and_then(|v| v.get("url")).and_then(Value::as_str).and_then(safe_url) {
             let _ = write!(out, "<img src=\"{}\" alt=\"\">", esc_html(thumb));
         }
+        let footer = str_field(&e["footer"], "text");
+        if !footer.is_empty() {
+            let _ = write!(out, "<div class=\"md-sub\">{}</div>", esc_html(footer));
+        }
         out.push_str("</div>");
     }
 }
 
+fn render_components_html(msg: &Value, names: &ExportNames, out: &mut String) {
+    let mut pieces = Vec::new();
+    component_pieces(&msg["components"], &mut pieces);
+    for piece in pieces {
+        let _ = match piece {
+            Piece::Text(text) => write!(out, "{}", render_markdown_html(text, msg, names)),
+            Piece::Media(url) => match safe_url(url) {
+                Some(u) if is_playable_video_url(u) => write!(out, "<div class=\"att\"><video controls preload=\"metadata\" src=\"{}\"></video></div>", esc_html(u)),
+                Some(u) => write!(out, "<div class=\"att\"><img src=\"{}\" alt=\"\"></div>", esc_html(u)),
+                None => Ok(()),
+            },
+            Piece::File(url) => match safe_url(url) {
+                Some(u) => write!(out, "<div class=\"att\"><a class=\"att-file\" href=\"{0}\" target=\"_blank\" rel=\"noopener noreferrer\">{0}</a></div>", esc_html(u)),
+                None => Ok(()),
+            },
+        };
+    }
+    if let Some(poll) = poll_text(msg) {
+        let _ = write!(out, "<div class=\"embed\">{}</div>", esc_html(&poll));
+    }
+}
+
 pub(super) fn render_message_html(msg: &Value, names: &ExportNames) -> String {
+    let msg = shown(msg);
     let id = str_field(msg, "id");
     let ts_raw = str_field(msg, "timestamp");
     let ts = format_ts_local(ts_raw);
@@ -481,11 +571,13 @@ pub(super) fn render_message_html(msg: &Value, names: &ExportNames) -> String {
         }
         render_attachments_html(snap, &mut out);
         render_embeds_html(snap, names, &mut out);
+        render_components_html(snap, names, &mut out);
         render_stickers_html(snap, &mut out);
         out.push_str("</div>");
     }
     render_attachments_html(msg, &mut out);
     render_embeds_html(msg, names, &mut out);
+    render_components_html(msg, names, &mut out);
     render_stickers_html(msg, &mut out);
     if let Some(rx) = msg.get("reactions").and_then(Value::as_array).filter(|a| !a.is_empty()) {
         out.push_str("<div class=\"reactions\">");
@@ -520,6 +612,7 @@ pub(super) const CSV_HEADER: &str = "MessageID,AuthorID,Author,Timestamp,Content
 pub(super) const FORUM_CSV_HEADER: &str = "ForumID,ForumName,PostID,PostTitle,MessageID,AuthorID,Author,Timestamp,Content,Attachments,Reactions\n";
 
 fn message_csv_fields(msg: &Value) -> [String; 7] {
+    let msg = shown(msg);
     let id = str_field(msg, "id").to_owned();
     let aid = str_field(&msg["author"], "id").to_owned();
     let author = author_display(msg);
@@ -534,6 +627,12 @@ fn message_csv_fields(msg: &Value) -> [String; 7] {
             content.push_str("[Forwarded] ");
             content.push_str(fc);
         }
+    }
+    for extra in forwarded_snapshot(msg).into_iter().chain([msg]).flat_map(extra_text) {
+        if !content.is_empty() {
+            content.push('\n');
+        }
+        content.push_str(&extra);
     }
     let atts = msg
         .get("attachments")
@@ -578,6 +677,7 @@ pub(super) fn plain_text_header(title: &str, id: u64) -> String {
 }
 
 pub(super) fn render_message_txt(msg: &Value, names: &ExportNames) -> String {
+    let msg = shown(msg);
     let ts_raw = str_field(msg, "timestamp");
     let ts = format_ts_local(ts_raw);
     if let Some(sys) = system_message_text(msg, names) {
@@ -586,6 +686,9 @@ pub(super) fn render_message_txt(msg: &Value, names: &ExportNames) -> String {
     let mut out = format!("[{ts}] {}: {}", author_display(msg), str_field(msg, "content"));
     if let Some(snap) = forwarded_snapshot(msg) {
         let _ = write!(out, "\n  [Forwarded]: {}", str_field(snap, "content"));
+    }
+    for extra in forwarded_snapshot(msg).into_iter().chain([msg]).flat_map(extra_text) {
+        let _ = write!(out, "\n  {}", extra.replace('\n', "\n  "));
     }
     if let Some(stickers) = msg.get("sticker_items").or_else(|| msg.get("stickers")).and_then(Value::as_array).filter(|a| !a.is_empty()) {
         let s: Vec<&str> = stickers.iter().filter_map(|x| x.get("name").and_then(Value::as_str)).collect();
@@ -692,5 +795,49 @@ mod tests {
         let sys = json!({ "id": "4", "type": 6, "timestamp": "2026-12-20T12:00:00Z", "author": { "id": "10", "username": "Alice" } });
         assert!(render_message_html(&sys, &names).contains("pinned a message"));
         assert!(render_message_txt(&sys, &names).contains("pinned a message"));
+    }
+
+    #[test]
+    fn a_bots_message_keeps_its_words_in_every_format() {
+        let names = sample_names();
+        let bot = json!({
+            "id": "5", "timestamp": "2026-12-20T12:00:00Z", "author": { "id": "10", "username": "bot" }, "content": "",
+            "embeds": [{ "type": "rich", "author": { "name": "Shop" }, "title": "Order <1>", "description": "for <@11>",
+                "fields": [{ "name": "Total", "value": "**5**, paid" }], "footer": { "text": "Thanks" } }],
+            "components": [{ "type": 17, "components": [
+                { "type": 9, "components": [{ "type": 10, "content": "# Card" }], "accessory": { "type": 11, "media": { "url": "https://cdn.discordapp.com/t.png" } } },
+                { "type": 12, "items": [{ "media": { "url": "https://cdn.discordapp.com/g.png" } }] },
+                { "type": 13, "file": { "url": "https://cdn.discordapp.com/f.zip" } }
+            ] }],
+            "poll": { "question": { "text": "Which?" }, "answers": [{ "poll_media": { "text": "This" } }, { "poll_media": { "text": "That" } }] }
+        });
+        let html = render_message_html(&bot, &names);
+        for part in ["Shop", "Order &lt;1&gt;", "@Alice", "Total", "<strong>5</strong>, paid", "Thanks", "<h1 class=\"md-h1\">Card</h1>", "src=\"https://cdn.discordapp.com/t.png\"", "src=\"https://cdn.discordapp.com/g.png\"", "href=\"https://cdn.discordapp.com/f.zip\"", "Which?", "This", "That"] {
+            assert!(html.contains(part), "the page has no {part}: {html}");
+        }
+        let (txt, csv) = (render_message_txt(&bot, &names), render_message_csv(&bot, None));
+        for part in ["Shop", "Order <1>", "Total: **5**, paid", "Thanks", "# Card", "https://cdn.discordapp.com/g.png", "https://cdn.discordapp.com/f.zip", "Which?", "This", "That"] {
+            assert!(txt.contains(part), "the text has no {part}: {txt}");
+            assert!(csv.contains(part), "the table has no {part}: {csv}");
+        }
+        // (A link's preview is the page's words, not the sender's.)
+        let link = json!({ "id": "6", "timestamp": "2026-12-20T12:00:00Z", "author": { "id": "10", "username": "bob" }, "content": "https://example.com", "embeds": [{ "type": "article", "title": "Example" }] });
+        assert!(!render_message_txt(&link, &names).contains("Example"));
+    }
+
+    #[test]
+    fn a_threads_first_message_is_whole() {
+        let names = ExportNames::default();
+        let long = "word ".repeat(60) + "end";
+        let starter = json!({
+            "id": "7", "type": 21, "timestamp": "2026-12-20T12:00:01Z", "author": { "id": "10", "username": "bob" }, "content": "",
+            "referenced_message": { "id": "6", "type": 0, "timestamp": "2026-12-20T12:00:00Z", "author": { "id": "11", "username": "alice" }, "content": long }
+        });
+        for shown in [render_message_html(&starter, &names), render_message_txt(&starter, &names), render_message_csv(&starter, None)] {
+            assert!(shown.contains(&long) && shown.contains("alice") && !shown.contains("bob"), "{shown}");
+        }
+        // Its message was deleted: what is left is shown.
+        let gone = json!({ "id": "7", "type": 21, "timestamp": "2026-12-20T12:00:01Z", "author": { "id": "10", "username": "bob" }, "content": "", "referenced_message": null });
+        assert!(render_message_txt(&gone, &names).contains("bob"));
     }
 }

@@ -104,6 +104,13 @@ fn checker(store: &Store, demo: bool) -> impl Fn(Id) -> FavoriteCheck + '_ {
     }
 }
 
+/// What a folded Favourites category still lists, as Discord does: what's open,
+/// whatever pinged you, and unread channels (`unread`: not a muted channel's,
+/// a DM's or a voice channel's).
+fn stays_when_folded(open: bool, mentions: u32, unread: bool) -> bool {
+    open || mentions > 0 || unread
+}
+
 /// Is `voice` a voice-like channel (they sort after the rest in a group)?
 fn is_voice(store: &Store, id: Id) -> bool {
     store.channels.get(&id).is_some_and(|c| channel_kind::is_voice(c.kind))
@@ -275,9 +282,7 @@ impl RustCord {
                     let mentions = self.store.mentions(id);
                     let muted = self.store.channel_muted(id);
                     let private = c.guild_id.is_none();
-                    // A folded category keeps only what's open or unread (never
-                    // muted channels, DMs or voice), like Discord's.
-                    if folded && !(selected || (unread || mentions > 0) && !muted && !private && !channel_kind::is_voice(c.kind)) {
+                    if folded && !stays_when_folded(selected, mentions, unread && !muted && !private && !channel_kind::is_voice(c.kind)) {
                         continue;
                     }
                     let name = self.favorite_name(c);
@@ -1198,4 +1203,17 @@ fn name_field(ui: &mut Ui, t: &Theme, label: &str, text: &mut String, hint: &str
         enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
     });
     enter
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The Favourites server's red number counts these: they have to show.
+    #[test]
+    fn a_folded_category_keeps_every_channel_that_pinged_you() {
+        assert!(stays_when_folded(false, 1, false), "a muted channel, a DM or a voice channel with a ping");
+        assert!(stays_when_folded(true, 0, false) && stays_when_folded(false, 0, true));
+        assert!(!stays_when_folded(false, 0, false));
+    }
 }

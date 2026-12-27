@@ -340,6 +340,12 @@ const PERMISSIONS: &[(u32, &str)] = &[
     (48, "Set Voice Channel Status"),
 ];
 
+/// What the bot is given: never a permission this window has no name for, as
+/// it couldn't show it to you.
+fn granted(asked: u64, denied: u64) -> u64 {
+    PERMISSIONS.iter().fold(0, |all, (bit, _)| all | 1u64 << bit) & asked & !denied
+}
+
 /// What an app that knows these scopes can do with your messages.
 fn messages_line(scopes: &[String]) -> &'static str {
     let has = |list: &[&str]| scopes.iter().any(|s| list.contains(&s.as_str()));
@@ -501,7 +507,7 @@ impl Authorize {
 
     fn body(&self, authorize: bool, context: Value) -> Value {
         let server = self.install == Some(Install::Server);
-        let mut body = json!({ "permissions": (self.ask.permissions & !self.denied).to_string(), "authorize": authorize, "location_context": context });
+        let mut body = json!({ "permissions": granted(self.ask.permissions, self.denied).to_string(), "authorize": authorize, "location_context": context });
         if let Some(install) = self.install {
             body["integration_type"] = json!(install as u8);
         }
@@ -788,7 +794,8 @@ impl RustCord {
             Stage::Scopes | Stage::Permissions => self.authorize_page(ui, &t, &mut a, avatar.as_ref(), busy, &mut act),
         });
         if a.guild != was {
-            a.channel = None;
+            // (What you can grant, and chose not to, was about the other server.)
+            (a.channel, a.denied) = (None, 0);
         }
         let again = a.guild.filter(|g| a.guild != was && a.picks_channel() && Some(*g) != a.channels.as_ref().map(|c| c.0));
         // (Taken, so that Escape doesn't close what's behind this window too.)
@@ -1273,6 +1280,12 @@ mod tests {
         ] {
             assert_eq!(Ask::of_link(no), None, "{no}");
         }
+    }
+
+    #[test]
+    fn a_permission_that_cant_be_shown_isnt_granted() {
+        assert_eq!(granted(1 << 3 | 1 << 11 | 1 << 60, 0), 1 << 3 | 1 << 11);
+        assert_eq!(granted(1 << 3 | 1 << 11, 1 << 3), 1 << 11);
     }
 
     #[test]

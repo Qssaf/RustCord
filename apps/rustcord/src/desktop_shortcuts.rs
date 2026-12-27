@@ -298,6 +298,10 @@ fn worded(list: Vec<(String, HashMap<String, OwnedValue>)>) -> Vec<(Shortcut, St
 mod tests {
     use super::*;
 
+    /// What is held is the whole program's: `let_go` in one test would let go
+    /// of another's keys.
+    static HELD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn a_shortcut_without_keys_is_not_set() {
         let about = |keys: &str| HashMap::from([("trigger_description".to_string(), OwnedValue::try_from(Value::from(keys)).unwrap()), ("description".to_string(), OwnedValue::try_from(Value::from("x")).unwrap())]);
@@ -309,6 +313,7 @@ mod tests {
     /// the key went up.
     #[test]
     fn a_held_key_is_let_go_when_the_portal_goes() {
+        let _alone = HELD.lock().unwrap_or_else(|e| e.into_inner());
         hotkey::set_push_to_talk(Some(hotkey::DESKTOP_KEY));
         hotkey::take_push_to_talk_changes();
         key(Shortcut::PushToTalk, true);
@@ -321,6 +326,7 @@ mod tests {
 
     #[test]
     fn open_soundboard_hold_is_told_down_and_up() {
+        let _alone = HELD.lock().unwrap_or_else(|e| e.into_inner());
         hotkey::take_soundboard_changes();
         key(Shortcut::SoundboardHold, true);
         // (The desktop repeating itself is no second press.)

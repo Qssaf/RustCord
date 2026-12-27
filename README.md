@@ -228,8 +228,8 @@ A copy from a package manager is updated by the package manager instead of by Ru
   in the Go Live window limits the sound to the applications you choose, also while you're live.
 - **The tray icon:** RustCord has a notification-area icon, and closing the window leaves it
   running there, as Discord does (turn that off in System → General → Minimize RustCord to
-  System Tray). KDE, XFCE and Cinnamon show the icon out of the box; on GNOME, install the
-  AppIndicator extension first.
+  System Tray). A red dot on it means a mention or a direct message waits for you. KDE, XFCE and
+  Cinnamon show the icon out of the box; on GNOME, install the AppIndicator extension first.
 - Linux support is still new, so please [report problems](https://github.com/VRonGitHub/RustCord/issues).
 
 ### 🍎 macOS (experimental)

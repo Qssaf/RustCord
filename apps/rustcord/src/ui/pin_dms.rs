@@ -150,7 +150,9 @@ impl RustCord {
         match Pins::load(&e.settings, me) {
             Ok(p) => Some(p),
             Err(e) => {
-                log::warn!("{e}");
+                // (Asked for every frame: said once.)
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| log::warn!("{e}"));
                 None
             }
         }

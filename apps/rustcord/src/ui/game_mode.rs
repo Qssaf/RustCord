@@ -8,7 +8,7 @@ use crate::hibernate::{ForGame, GameMode, View};
 use crate::i18n::{tr, trf};
 use crate::style::Theme;
 use discord::model::{channel_kind, Id, Message};
-use eframe::egui::{self, Align, CentralPanel, Color32, Frame, Key, Label, Layout, RichText, ScrollArea, TextEdit, TopBottomPanel};
+use eframe::egui::{self, Align, CentralPanel, Color32, Frame, Key, Label, Layout, RichText, TextEdit, TopBottomPanel};
 
 /// Messages the text chat shows.
 const MESSAGES: usize = 50;
@@ -111,7 +111,7 @@ impl RustCord {
         self.ensure_loaded(channel);
         self.text_chat_box(ctx, channel, fill);
         CentralPanel::default().frame(Frame::none().fill(fill).inner_margin(egui::Margin { left: 12.0, right: 4.0, top: 0.0, bottom: 0.0 })).show(ctx, |ui| {
-            let out = ScrollArea::vertical().id_salt(("game_mode_chat", channel.0)).auto_shrink(false).stick_to_bottom(true).show(ui, |ui| {
+            let out = super::scroll::vertical().id_salt(("game_mode_chat", channel.0)).auto_shrink(false).stick_to_bottom(true).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 for line in self.text_lines(channel) {
                     if let Some((who, when)) = line.head {

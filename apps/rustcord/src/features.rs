@@ -2778,6 +2778,8 @@ impl RustCord {
             }
             None => {
                 self.pending_dm = (!text.is_empty()).then_some((user, text, sent));
+                // (A call that waited for a DM that couldn't be opened.)
+                self.pending_dm_call = None;
                 self.backend.send(Command::OpenDm { user, location: opened });
             }
         }

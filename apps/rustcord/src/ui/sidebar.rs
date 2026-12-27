@@ -707,7 +707,7 @@ const TYPING_DOTS_W: f32 = 22.0;
 pub(super) struct RowRight {
     id: Option<egui::Id>,
     /// How many hover buttons (chat, invite, edit) the caller draws while the row
-    /// is hovered or selected; they replace the badge and the user count.
+    /// is hovered or selected; they replace the user count and go left of the badge.
     buttons: u8,
     /// A voice channel's "people / limit" pill.
     users: Option<(usize, u32)>,
@@ -748,7 +748,7 @@ fn channel_row_ex(ui: &mut Ui, id: egui::Id, t: &Theme, selected: bool, unread: 
     let hovered = eframe::pointer_over(ui, r);
     if buttons > 0 && (hovered || selected || ui.memory(|m| m.focused().is_some_and(|f| (0..3).any(|i| f == resp.id.with(("chan_btn", i)))))) {
         // Discord: 16 px icons, the gear 8 px in from the right, 4 px apart.
-        let mut x = inner.right() - 16.0;
+        let mut x = inner.right() - 16.0 - badge_room(mentions);
         for (glyph, tip, which, shown, pressed) in [
             (icon::SETTINGS, "Edit Channel", 1, ex.can_edit, &mut edit),
             (icon::INVITE, "Create Invite", 0, ex.can_invite, &mut invite),
@@ -766,6 +766,15 @@ fn channel_row_ex(ui: &mut Ui, id: egui::Id, t: &Theme, selected: bool, unread: 
         }
     }
     RowOut { resp, invite, edit, chat, marks }
+}
+
+/// How far a mention badge pushes a row's hover buttons to the left.
+fn badge_room(mentions: u32) -> f32 {
+    match mentions {
+        0 => 0.0,
+        1..=99 => 24.0,
+        _ => 32.0,
+    }
 }
 
 /// A channel link. `right`: what its right end shows; the name is cut with
@@ -820,11 +829,10 @@ pub(super) fn channel_row(ui: &mut Ui, t: &Theme, selected: bool, unread: bool, 
         crate::style::medium(16.0)
     };
     let show_buttons = right.buttons > 0 && (selected || eframe::pointer_over(ui, rect));
-    let mentions = if show_buttons { 0 } else { mentions };
     // Discord shows the user count only where nothing else sits.
     let users = right.users.filter(|_| !show_buttons && mentions == 0 && !selected).map(|(n, limit)| UserLimitPill::new(ui, t, n, limit));
     let reserve = if show_buttons {
-        right.buttons as f32 * 20.0 + 9.0
+        right.buttons as f32 * 20.0 + 9.0 + badge_room(mentions)
     } else if mentions > 0 {
         30.0
     } else if let Some(p) = &users {
@@ -4025,6 +4033,8 @@ mod rail_tests {
     fn channel_layout_follows_folded_thread_state() {
         let mut store = Store::default();
         let id = Id(12);
+        // (A thread is listed under its channel, or not at all.)
+        store.upsert_channel(&serde_json::json!({"id":"11", "guild_id":"500", "type":0, "parent_id":"10"}));
         store.upsert_channel(&serde_json::json!({"id":"12", "guild_id":"500", "type":11, "parent_id":"11", "last_message_id":"99"}));
         store.joined_threads.insert(id);
         let thread = ChannelRow::Thread { id, name: "post".into(), category: Some(Id(10)), last: true };

@@ -73,8 +73,11 @@ impl RustCord {
         if !held.command || k >= super::sensitive::LOCKED || self.rencord.enabled(more::REVEAL_ALL_SPOILERS_ID).is_none() {
             return;
         }
-        let Some(list) = self.current_channel.and_then(|ch| self.store.messages.get(&ch)).map(|cm| &cm.list) else { return };
-        for m in list.iter().filter(|m| held.shift || m.id == id || m.attachments.iter().any(|a| a.id == id)) {
+        // (The chat it is in: the open one or the one beside it.)
+        let holds = |m: &discord::model::Message| m.id == id || m.attachments.iter().any(|a| a.id == id);
+        let chats = [self.current_channel, self.split_thread()].into_iter().flatten().filter_map(|ch| self.store.messages.get(&ch));
+        let Some(list) = chats.map(|cm| &cm.list).find(|list| list.iter().any(holds)) else { return };
+        for m in list.iter().filter(|m| held.shift || holds(m)) {
             // (Every spoiler in a text has two bars on each side.)
             self.revealed.extend((0..m.content.matches("||").count().div_ceil(2)).map(|k| (m.id, k)));
             self.revealed.extend(m.attachments.iter().filter(|a| a.filename.starts_with("SPOILER_")).map(|a| (a.id, 0)));

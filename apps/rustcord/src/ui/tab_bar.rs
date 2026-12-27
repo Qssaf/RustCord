@@ -560,6 +560,12 @@ impl RustCord {
             }
         }
 
+        // (A tab that closed, or scrolled out of the bar, while it was dragged
+        // doesn't say that the button was let go.)
+        if !ctx.input(|i| i.pointer.any_down()) {
+            self.tab_ui.drag = None;
+        }
+
         // "+": the quick switcher, its pick in a new tab.
         let plus = Rect::from_min_size(pos2(strip.right() + GAP, strip.top()), vec2(HEIGHT, HEIGHT));
         let full = self.tabs.is_full();

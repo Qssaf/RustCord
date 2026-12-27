@@ -790,6 +790,10 @@ fn parse_alpha(a: &str) -> Option<u8> {
 }
 
 fn parse_hex(hex: &str) -> Option<Rgba> {
+    // (The slices below cut between bytes, and Rust reads "+1" as a number too.)
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
     let digit = |i: usize| u8::from_str_radix(&hex[i..i + 1], 16).ok().map(|d| d * 17);
     let pair = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).ok();
     match hex.len() {
@@ -833,6 +837,16 @@ fn hsl_to_rgb(h: f64, s: f64, l: f64) -> (u8, u8, u8) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_colour_with_other_letters_is_no_colour() {
+        // (Three and four bytes long, like #abc and #abcd.)
+        for bad in ["\u{e9}a", "a\u{e9}", "\u{e9}\u{e9}", "\u{1f600}", "abc\u{e9}f"] {
+            assert_eq!(parse_hex(bad), None, "{bad}");
+        }
+        assert_eq!(parse_hex("abc"), Some([0xaa, 0xbb, 0xcc, 255]));
+        assert_eq!(parse_hex("+1+2+3"), None);
+    }
 
     #[test]
     fn hidden_parts() {

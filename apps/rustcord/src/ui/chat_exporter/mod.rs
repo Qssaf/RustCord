@@ -1000,12 +1000,26 @@ fn run_forum(
     Ok(total_msgs)
 }
 
-/// Poll the exporter on a blocking thread: rendering and file writes are synchronous.
+/// Runs `work` on a thread of its own, inside this runtime. The runtime has few
+/// blocking threads and looks up addresses on them: as many exports would take
+/// them all, and wait for good for an answer none was left to fetch.
+fn on_own_thread<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> std::io::Result<tokio::sync::oneshot::Receiver<T>> {
+    let runtime = tokio::runtime::Handle::current();
+    let (done, answer) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new().name("chat-export".into()).spawn(move || {
+        let _inside = runtime.enter();
+        let _ = done.send(work());
+    })?;
+    Ok(answer)
+}
+
+/// Runs an export: rendering and file writes are synchronous, so it has a
+/// thread to itself.
 pub async fn run(http: discord::http::Http, req: ExportRequest, ctx: Option<egui::Context>) {
     let ExportRequest { channel, name, is_forum, cached_posts, names, opts, path, state, cancel } = req;
     let shared = state.clone();
     let repaint = ctx.clone();
-    let worker = tokio::task::spawn_blocking(move || {
+    let worker = on_own_thread(move || {
         if cancel.is_cancelled() {
             return Err(ExportError::Canceled);
         }
@@ -1033,11 +1047,14 @@ pub async fn run(http: discord::http::Http, req: ExportRequest, ctx: Option<egui
         };
         commit(out, &path, n, &cancel)
     });
-    let result = match worker.await {
-        Ok(Ok(n)) => Ok(Some(n)),
-        Ok(Err(ExportError::Canceled)) => Ok(None),
-        Ok(Err(e)) => Err(e.to_string()),
-        Err(e) => Err(format!("Export worker stopped: {e}")),
+    let result = match worker {
+        Ok(worker) => match worker.await {
+            Ok(Ok(n)) => Ok(Some(n)),
+            Ok(Err(ExportError::Canceled)) => Ok(None),
+            Ok(Err(e)) => Err(e.to_string()),
+            Err(_) => Err("the export stopped unexpectedly".to_string()),
+        },
+        Err(e) => Err(format!("couldn't start the export: {e}")),
     };
     finish(&state, result, ctx.as_ref());
 }
@@ -1058,6 +1075,18 @@ pub fn finish(state: &Mutex<JobState>, result: Result<Option<u64>, String>, ctx:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exports_leave_the_runtimes_blocking_threads_alone() {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).max_blocking_threads(1).enable_all().build().unwrap();
+        let sum = rt.block_on(async {
+            // (Each needs the only blocking thread while it runs, as a request looking up an address does.)
+            let lookup = |n: u32| move || tokio::runtime::Handle::current().block_on(async move { tokio::task::spawn_blocking(move || n).await.unwrap() });
+            let both = async { on_own_thread(lookup(1)).unwrap().await.unwrap() + on_own_thread(lookup(2)).unwrap().await.unwrap() };
+            tokio::time::timeout(Duration::from_secs(20), both).await
+        });
+        assert_eq!(sum.ok(), Some(3));
+    }
 
     #[test]
     fn dates_limits_and_eta() {

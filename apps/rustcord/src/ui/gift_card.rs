@@ -242,9 +242,9 @@ fn sentence(ui: &mut Ui, t: &Theme, rect: Rect, body: &[Part], size: f32, color:
 
 impl RustCord {
     /// Each frame: ask for the gifts of the open channel's messages (and the
-    /// thread's beside it), one at a time.
+    /// chat's beside it), one at a time.
     pub fn gifts_tick(&mut self, ctx: &egui::Context) {
-        let channels = (self.current_channel, self.thread_panel);
+        let channels = (self.current_channel, self.split_thread());
         let lists = [channels.0, channels.1].into_iter().flatten().filter_map(|c| self.store.messages.get(&c));
         self.gifts.watch(channels, self.store.me_id(), lists.flat_map(|cm| cm.list.iter()));
         let (send, wake) = self.gifts.due(Instant::now());

@@ -669,14 +669,7 @@ impl RustCord {
     /// Mark as Read for several servers at once (Rencord's Read All): their
     /// channels go in one list, so it takes as few requests as one server.
     pub fn mark_guilds_read(&mut self, guilds: &[Id]) {
-        // A forum can have new posts without a newer last message.
-        let ids: Vec<Id> = self
-            .store
-            .channels
-            .values()
-            .filter(|c| c.guild_id.is_some_and(|g| guilds.contains(&g)) && !self.store.is_hidden(c) && self.channel_gate(c.id).is_none() && (channel_kind::is_forum(c.kind) || self.store.is_unread(c.id) || self.store.mentions(c.id) > 0))
-            .map(|c| c.id)
-            .collect();
+        let ids = self.store.channels_to_read(guilds);
         if self.new_since.is_some_and(|n| self.store.channels.get(&n.channel).is_some_and(|c| c.guild_id.is_some_and(|g| guilds.contains(&g)))) {
             self.new_since = None;
         }

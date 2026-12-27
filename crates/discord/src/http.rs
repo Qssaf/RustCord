@@ -1179,6 +1179,18 @@ impl PageAnswer {
     }
 }
 
+/// What Discord said about a request it refused: its `message`, or the whole
+/// answer (a captcha to solve has no message, and is read from here).
+fn refusal_words(answer: Option<&Value>, status: StatusCode, text: String) -> String {
+    match answer {
+        Some(v) => v.get("message").and_then(Value::as_str).map_or(text, String::from),
+        // The web page a server in front of Discord's sends when that one is
+        // down: nothing for people to read in a notice.
+        None if text.trim_start().starts_with('<') || text.trim().is_empty() || text.len() > 300 => status.canonical_reason().unwrap_or("no reason given").to_string(),
+        None => text,
+    }
+}
+
 /// A body as JSON, read as a browser reads it: a leading byte order mark
 /// is skipped.
 fn browser_json(body: &str) -> Option<Value> {
@@ -1612,10 +1624,7 @@ impl Http {
             Sent::done(&mut trace, Some(status.as_u16()), text.len(), None);
             if !status.is_success() {
                 let parsed = serde_json::from_str::<Value>(&text).ok();
-                let mut message = parsed
-                    .as_ref()
-                    .and_then(|v| v.get("message").and_then(Value::as_str).map(String::from))
-                    .unwrap_or(text);
+                let mut message = refusal_words(parsed.as_ref(), status, text);
                 // "Invalid Form Body": say which fields and why.
                 let fields = parsed.as_ref().map(|v| form_errors(&v["errors"], "")).unwrap_or_default();
                 if !fields.is_empty() {
@@ -1679,7 +1688,7 @@ impl Http {
             };
             if !status.is_success() {
                 let parsed = serde_json::from_str::<Value>(&text).ok();
-                let mut message = parsed.as_ref().and_then(|v| v.get("message").and_then(Value::as_str).map(String::from)).unwrap_or(text);
+                let mut message = refusal_words(parsed.as_ref(), status, text);
                 let fields = parsed.as_ref().map(|v| form_errors(&v["errors"], "")).unwrap_or_default();
                 if !fields.is_empty() {
                     message = format!("{message} ({})", fields.join("; "));
@@ -2541,6 +2550,18 @@ fn describe_voice_message(attachments: &mut [Value], voice: &VoiceMessageMeta) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_servers_error_page_is_not_shown_as_words() {
+        let words = |status: u16, text: &str| refusal_words(serde_json::from_str(text).ok().as_ref(), StatusCode::from_u16(status).unwrap(), text.to_string());
+        assert_eq!(words(502, "<!DOCTYPE html>\n<html><head><title>discord.com | 502</title>"), "Bad Gateway");
+        assert_eq!(words(503, ""), "Service Unavailable");
+        assert_eq!(words(429, "error code: 1015"), "error code: 1015");
+        assert_eq!(words(403, r#"{ "message": "Missing Access", "code": 50001 }"#), "Missing Access");
+        // A captcha has no message: whoever solves it reads the whole answer.
+        let captcha = r#"{ "captcha_key": ["captcha-required"], "captcha_sitekey": "x" }"#;
+        assert_eq!(words(400, captcha), captcha);
+    }
+
     #[test]
     fn a_clip_says_what_it_is_where_its_file_goes() {
         let clip = crate::model::ClipDetails { title: "Shell yeah".into(), application: Some(Id(5)), created_at: "2026-12-26T11:00:00.000Z".into(), people: vec![Id(7)] };

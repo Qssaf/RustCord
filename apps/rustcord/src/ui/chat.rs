@@ -2352,6 +2352,11 @@ impl RustCord {
         self.thread_panel.filter(|th| self.store.channels.get(th).is_some_and(|c| c.parent_id.is_some() && c.parent_id == self.current_channel)).or_else(|| self.beside_channel())
     }
 
+    /// Whether `channel`'s chat is on screen: the open one or the one beside it.
+    pub(crate) fn chat_shown(&self, channel: Id) -> bool {
+        self.current_channel == Some(channel) || self.split_thread() == Some(channel)
+    }
+
     /// The chat of a voice channel beside its call (Discord's chat bubble), or
     /// of a thread beside its channel: header with ×, the messages, and the
     /// message box. Returns true when it should close.

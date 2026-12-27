@@ -924,9 +924,19 @@ fn settings_from_ready(ready: &serde_json::Value, presence: &crate::presence::Sh
 
 /// The custom emojis of READY's servers (only the one with `id`, if given).
 fn ready_emojis(ready: &serde_json::Value, id: Option<Id>) -> Vec<discord::model::GuildEmoji> {
-    let id = id.map(|i| i.to_string());
-    let all = ready["guilds"].as_array().into_iter().flatten().flat_map(|g| g["emojis"].as_array().or_else(|| g["properties"]["emojis"].as_array()).into_iter().flatten());
-    all.filter(|e| id.as_deref().is_none_or(|id| e["id"].as_str() == Some(id))).filter_map(|e| serde_json::from_value(e.clone()).ok()).collect()
+    use serde_json::Value;
+    let named = id.map(|i| i.to_string());
+    // (A server's list comes as its JSON text, see `gateway::ready_lite`; the
+    // ones without the emoji looked for aren't worth reading.)
+    let list = |v: &Value| -> Vec<Value> {
+        match v {
+            Value::Array(list) => list.clone(),
+            Value::String(text) if named.as_deref().is_none_or(|id| text.contains(id)) => serde_json::from_str(text).unwrap_or_default(),
+            _ => Vec::new(),
+        }
+    };
+    let all = ready["guilds"].as_array().into_iter().flatten().flat_map(|g| list(if g["emojis"].is_null() { &g["properties"]["emojis"] } else { &g["emojis"] }));
+    all.filter(|e| named.as_deref().is_none_or(|id| e["id"].as_str() == Some(id))).filter_map(|e| serde_json::from_value(e).ok()).collect()
 }
 
 /// Where the last looked-up web client build number is kept between runs.
@@ -2871,6 +2881,16 @@ async fn account_request(http: &Http, method: reqwest::Method, path: &str, body:
 mod tests {
     use super::{new_ack_session, not_a_theme, AckQueue};
     use reqwest::StatusCode;
+
+    /// READY as the gateway hands it on: each server's emojis are JSON text.
+    #[test]
+    fn a_custom_statuss_emoji_is_found_in_ready() {
+        let ready = r#"{ "guilds": [{ "id": "1", "emojis": [{ "id": "7", "name": "wave", "animated": true }] }, { "id": "2", "emojis": [{ "id": "8", "name": "hat" }] }] }"#;
+        let ready = discord::gateway::parse_ready(ready).unwrap();
+        let found = super::ready_emojis(&ready, Some(discord::Id(7)));
+        assert!(found.len() == 1 && found[0].name.as_deref() == Some("wave") && found[0].animated);
+        assert_eq!(super::ready_emojis(&ready, None).len(), 2);
+    }
 
     #[test]
     fn voice_toggle_burst() {

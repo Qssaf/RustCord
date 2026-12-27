@@ -244,7 +244,7 @@ mod linux {
     struct Tray {
         tx: Sender<TrayAction>,
         ctx: eframe::egui::Context,
-        /// How you are in the call you're in, and whether anything is unread:
+        /// How you are in the call you're in, and whether you have a ping:
         /// its icon follows, as on Windows.
         state: TrayState,
     }
@@ -342,7 +342,7 @@ mod linux {
     static CUSTOM_ICON: Mutex<Option<&'static [u8]>> = Mutex::new(None);
 
     /// RustCord's icon at the sizes panels ask for, in the state asked for
-    /// (its red unread dot, its green call dot, its slash when muted): Discord's
+    /// (its red dot for a ping, its green call dot, its slash when muted): Discord's
     /// Windows tray icons, drawn into the pixmaps. A host scales whatever it
     /// gets, but a few exact sizes stay crisp.
     fn icon(kind: TrayIcon) -> Vec<ksni::Icon> {
@@ -775,7 +775,7 @@ mod linux {
         Ok(())
     }
 
-    /// Follow the app's state (unread, in a call, speaking, muted, deafened):
+    /// Follow the app's state (pinged, in a call, speaking, muted, deafened):
     /// the tray icon redraws in Discord's picture for it when it changes.
     pub fn set_tray_state(state: TrayState) {
         let Some(guard) = TRAY.get().and_then(|t| t.lock().ok()) else { return };
@@ -800,15 +800,16 @@ pub enum Badge {
 }
 
 /// What the tray shows, as Discord's SystemTrayManager hands it to its tray:
-/// how you are in the call you're in, and whether anything is unread.
+/// how you are in the call you're in, and whether you have a ping.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TrayState {
     /// None out of a call.
     pub call: Option<CallState>,
     /// The call hears you right now.
     pub speaking: bool,
-    /// Something is unread (Discord's: only while the unread badge is on).
-    pub unread: bool,
+    /// A red number waits somewhere (Discord's: anything unread; both only
+    /// while the unread badge is on).
+    pub pinged: bool,
 }
 
 /// You in the call you're in: the tray menu's Mute and Deafen.
@@ -838,7 +839,7 @@ pub enum TrayIcon {
 impl TrayState {
     /// Discord's choice: in a call deafened, else muted, else speaking, else
     /// just there (a moderator's mute or deafen counts too); out of one,
-    /// unread or not.
+    /// pinged or not.
     #[cfg_attr(not(windows), allow(dead_code))]
     pub fn icon(&self) -> TrayIcon {
         match self.call {
@@ -846,7 +847,7 @@ impl TrayState {
             Some(c) if c.muted || c.server_muted => TrayIcon::Muted,
             Some(_) if self.speaking => TrayIcon::Speaking,
             Some(_) => TrayIcon::Connected,
-            None if self.unread => TrayIcon::Unread,
+            None if self.pinged => TrayIcon::Unread,
             None => TrayIcon::Normal,
         }
     }
@@ -1695,11 +1696,11 @@ mod win {
         (rows == n as i32).then_some(px)
     }
 
-    /// Discord's red, of its tray's unread dot and slashes.
+    /// Discord's red, of its tray's dot and slashes.
     const TRAY_RED: [u8; 3] = [0xf0, 0x47, 0x47];
 
     /// RustCord's tray icon in Discord's other states, drawn at `n` px: its
-    /// red dot on RustCord's icon for unread messages, its green circle in a
+    /// red dot on RustCord's icon for pings, its green circle in a
     /// call (solid while you speak), and its slashed mic and headphones.
     unsafe fn tray_canvas(icon: super::TrayIcon, n: usize) -> Canvas {
         use super::TrayIcon::*;
@@ -1775,7 +1776,7 @@ mod win {
     }
 
     /// What the tray shows now (the menu reads it when it opens).
-    static STATE: Mutex<super::TrayState> = Mutex::new(super::TrayState { call: None, speaking: false, unread: false });
+    static STATE: Mutex<super::TrayState> = Mutex::new(super::TrayState { call: None, speaking: false, pinged: false });
 
     /// Show `state`: the icon changes only when its picture does.
     pub fn set_tray_state(state: super::TrayState) {
@@ -2553,14 +2554,14 @@ mod tests {
     #[test]
     fn the_tray_icon_follows_discords_order() {
         let call = |muted, deafened, server_muted, server_deafened| Some(CallState { muted, deafened, server_muted, server_deafened });
-        let icon = |call, speaking, unread| TrayState { call, speaking, unread }.icon();
+        let icon = |call, speaking, pinged| TrayState { call, speaking, pinged }.icon();
         assert_eq!(icon(call(true, true, false, false), true, true), TrayIcon::Deafened);
         assert_eq!(icon(call(false, false, true, true), true, true), TrayIcon::Deafened);
         assert_eq!(icon(call(true, false, false, false), true, true), TrayIcon::Muted);
         assert_eq!(icon(call(false, false, true, false), true, true), TrayIcon::Muted);
         assert_eq!(icon(call(false, false, false, false), true, true), TrayIcon::Speaking);
         assert_eq!(icon(call(false, false, false, false), false, true), TrayIcon::Connected);
-        // Out of a call only unread shows.
+        // Out of a call only a ping shows.
         assert_eq!(icon(None, false, true), TrayIcon::Unread);
         assert_eq!(icon(None, false, false), TrayIcon::Normal);
     }
