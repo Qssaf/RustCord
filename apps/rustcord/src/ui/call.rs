@@ -572,7 +572,7 @@ impl RustCord {
                 let look = self.look_in(gid, id);
                 // As Discord: the profile theme's colours, or the banner colour, or
                 // the avatar's own colour (as a banner-less profile has it).
-                let theme = profile.and_then(|p| p.theme_colors());
+                let theme = profile.and_then(|p| self.profile_colours(p));
                 let color = theme
                     .map(|(a, _)| a)
                     .or_else(|| profile.and_then(|p| p.accent_color()))

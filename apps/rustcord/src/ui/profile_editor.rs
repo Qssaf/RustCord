@@ -1,7 +1,7 @@
-//! User Settings → Profiles, laid out like Discord's profile editor (the
-//! editing panel of its profile window): "Main Profile" or a server's
-//! profile at the top left, the tiles that change how it looks under it, and
-//! the profile card on the right, edited where it's drawn.
+//! User Settings → Profiles, laid out like Discord's: "Main Profile" and
+//! "Per-server Profiles" at the top, what the profile says and how it looks
+//! on the left, and on the right the profile card as it will be, which stays
+//! in view as you scroll. (The name and pronouns can be edited on it too.)
 //!
 //! Save sends what Discord web's editor sends (read 2026-12-11), one request
 //! after the other and only what changed: name, picture, decoration,
@@ -15,9 +15,11 @@ use super::image_select::ImageSelect;
 use crate::app::{CaptchaPrompt, RustCord};
 use crate::backend::Command;
 use crate::captcha_view::Challenge;
-use crate::style::{icon, icon_font, overlay, rgb, Theme};
+use crate::style::{icon, icon_font, overlay, Theme};
 use discord::model::{AvatarDecoration, Collectibles, DisplayNameStyle, Id, Nameplate, PrimaryGuild, ProfileCollectible, ProfileEffectRef, ProfileMeta, User, UserProfile};
-use eframe::egui::{self, color_picker, pos2, vec2, Align2, Color32, FontId, Frame, Key, Margin, Order, Rect, RichText, Sense, Stroke, Ui};
+use super::colour_picker::{colour_picker, swatch};
+use eframe::egui::{self, pos2, vec2, Align2, FontId, Frame, Key, Margin, Order, Rect, RichText, Sense, Stroke, TextEdit, Ui};
+use rencord::plugins::fake_profile_themes;
 use serde_json::{json, Map, Value};
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -40,6 +42,9 @@ const TAG_STEP: &str = "set_server_tag";
 
 /// Discord's blurple, a theme or name colour's starting point.
 const BRAND: u32 = 0x5865F2;
+
+/// How wide the page's left column is.
+const FORM_W: f32 = 264.0;
 
 /// The main profile's bio placeholders: Discord shows one of them, picked
 /// at random.
@@ -146,7 +151,8 @@ enum Tile {
     Avatar,
     Decoration,
     NameStyle,
-    Theme,
+    Primary,
+    Accent,
     Banner,
     Effect,
     Frame,
@@ -184,8 +190,8 @@ pub struct ProfileEditor {
     /// The pass the page was last drawn in: shown again after a while, it
     /// reads the profile afresh.
     drawn: u64,
-    /// The open tile's popup: which, where, and the pass it opened in.
-    picker: Option<(Tile, egui::Pos2, u64)>,
+    /// The open tile's popup: which, the tile's place, and the pass it opened in.
+    picker: Option<(Tile, Rect, u64)>,
     /// The "Select an Image" window.
     pub(crate) window: Option<Box<ImageSelect>>,
     /// When the recent avatars were last asked for.
@@ -227,6 +233,11 @@ impl ProfileEditor {
         self.sending.as_ref().is_some_and(|s| s.tag() == tag)
     }
 
+    /// Whether changes wait for Save or Reset, which leaving would lose sight of.
+    pub fn waits_for_you(&self) -> bool {
+        self.key.is_some() && self.draft != self.original && self.sending.is_none()
+    }
+
     fn unsaved(&self) -> bool {
         self.key.is_some() && (self.draft != self.original || self.sending.is_some())
     }
@@ -250,10 +261,17 @@ pub fn bio_limit(apex: &crate::apex::Experiments) -> usize {
     if apex.variant("2026-08-user-bio-max-length") == Some(1) { 300 } else { 190 }
 }
 
+/// The bio as it is saved: with `hidden`, the theme's colours end it.
+fn full_bio(d: &Draft, hidden: bool) -> String {
+    let theme = d.theme.filter(|_| hidden).map(fake_profile_themes::hide).unwrap_or_default();
+    format!("{}{theme}", d.bio.trim())
+}
+
 /// The requests that save what differs between `was` and `now`, in the order
-/// Discord web sends them. `worn` is what the profile wears now: an effect is
+/// Discord web sends them. With `hidden`, the theme's colours go into the bio
+/// (see [`fake_profile_themes`]). `worn` is what the profile wears now: an effect is
 /// saved as the whole list with the new effect in place of the old.
-fn save_steps(guild: Option<Id>, was: &Draft, now: &Draft, worn: &[ProfileCollectible]) -> VecDeque<Step> {
+fn save_steps(guild: Option<Id>, was: &Draft, now: &Draft, worn: &[ProfileCollectible], hidden: bool) -> VecDeque<Step> {
     let (mut user, mut profile) = (Map::new(), Map::new());
     let sku = |c: &Option<Cosmetic>| json!(c.as_ref().map(|c| c.sku.to_string()));
     // (Names and bios are sent trimmed, as Discord's boxes keep them.)
@@ -287,13 +305,14 @@ fn save_steps(guild: Option<Id>, was: &Draft, now: &Draft, worn: &[ProfileCollec
     if let Some(p) = &now.banner {
         profile.insert("banner".into(), json!(p.as_ref().map(|p| &*p.data)));
     }
-    if now.bio.trim() != was.bio.trim() {
-        profile.insert("bio".into(), json!(now.bio.trim()));
+    let (bio, had) = (full_bio(now, hidden), full_bio(was, hidden));
+    if bio != had {
+        profile.insert("bio".into(), json!(bio));
     }
     if now.pronouns != was.pronouns {
         profile.insert("pronouns".into(), json!(now.pronouns));
     }
-    if now.theme != was.theme {
+    if now.theme != was.theme && !hidden {
         // (A server's theme goes back to your main one as [null, null].)
         let colours = match (now.theme, guild) {
             (Some(c), _) => json!(c),
@@ -400,7 +419,7 @@ fn wearing(c: &Cosmetic) -> User {
 }
 
 /// What your profile (or your profile in `guild`) says now.
-fn current(me: &User, nick: Option<String>, profile: &UserProfile, guild: Option<Id>) -> Draft {
+fn current(me: &User, nick: Option<String>, profile: &UserProfile, guild: Option<Id>, hidden: bool) -> Draft {
     let meta: Option<&ProfileMeta> = if guild.is_some() { profile.guild_member_profile.as_ref() } else { profile.user_profile.as_ref() };
     let member = profile.guild_member.as_ref().filter(|_| guild.is_some());
     let decoration = if guild.is_some() { member.and_then(|m| m.avatar_decoration_data.as_ref()) } else { me.avatar_decoration_data.as_ref() };
@@ -411,7 +430,10 @@ fn current(me: &User, nick: Option<String>, profile: &UserProfile, guild: Option
         },
         pronouns: meta.and_then(|m| m.pronouns.clone()).unwrap_or_default(),
         bio: meta.and_then(|m| m.bio.clone()).unwrap_or_default(),
-        theme: meta.and_then(|m| m.theme_colors.as_deref()).and_then(|c| Some([*c.first()?, *c.get(1)?])),
+        theme: match hidden {
+            true => meta.and_then(|m| m.hidden_theme),
+            false => meta.and_then(|m| m.theme_colors.as_deref()).and_then(|c| Some([*c.first()?, *c.get(1)?])),
+        },
         style: match guild {
             Some(_) => member.and_then(|m| m.display_name_styles.clone()),
             None => me.display_name_styles.clone().or_else(|| profile.user.display_name_styles.clone()),
@@ -495,7 +517,7 @@ fn preview(me: &User, profile: &UserProfile, guild: Option<Id>, d: &Draft, tag: 
     let meta = if guild.is_some() { &mut p.guild_member_profile } else { &mut p.user_profile }.get_or_insert_with(Default::default);
     meta.pronouns = Some(d.pronouns.clone());
     meta.bio = Some(d.bio.clone());
-    meta.theme_colors = d.theme.map(|c| c.to_vec());
+    (meta.theme_colors, meta.hidden_theme) = (d.theme.map(|c| c.to_vec()), None);
     meta.profile_effect = d.effect.as_ref().map(|c| ProfileEffectRef { id: c.sku, sku_id: Some(c.sku) });
     let worn = meta.collectibles.get_or_insert_with(Default::default);
     worn.retain(|c| u64::from(c.kind) != PROFILE_FRAME);
@@ -560,19 +582,28 @@ fn plus(ui: &Ui, t: &Theme, at: egui::Pos2) {
     ui.painter().text(at, Align2::CENTER_CENTER, icon::ADD, icon_font(12.0), t.bg_primary);
 }
 
-fn number(c: Color32) -> u32 {
-    (c.r() as u32) << 16 | (c.g() as u32) << 8 | c.b() as u32
-}
-
-fn colour_picker(ui: &mut Ui, t: &Theme, label: &str, value: &mut u32) -> bool {
-    ui.label(RichText::new(crate::i18n::tr(label)).size(12.0).color(t.header_secondary));
-    let mut colour = rgb(*value);
-    let changed = color_picker::color_picker_color32(ui, &mut colour, color_picker::Alpha::Opaque);
-    if changed {
-        *value = number(colour);
+/// A text box under its label, with how much of `limit` is used (when it says).
+fn field(ui: &mut Ui, t: &Theme, label: &str, used: Option<(usize, usize)>, id: egui::Id, add: impl FnOnce(&mut Ui)) {
+    ui.add_space(16.0);
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::hover());
+    ui.painter().text(r.left_center(), Align2::LEFT_CENTER, crate::i18n::tr(label), crate::style::medium(14.0), t.header_primary);
+    if let Some((used, limit)) = used {
+        ui.painter().text(r.right_center(), Align2::RIGHT_CENTER, format!("{used}/{limit}"), FontId::proportional(12.0), if used > limit { t.danger } else { t.text_muted });
     }
     ui.add_space(8.0);
-    changed
+    let edge = if ui.memory(|m| m.has_focus(id)) { Stroke::new(1.0_f32, t.accent) } else { Stroke::new(1.0_f32, overlay(0.12)) };
+    Frame::none().fill(super::select::field_fill(t)).stroke(edge).rounding(8.0).inner_margin(Margin::symmetric(12.0, 10.0)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        add(ui);
+    });
+}
+
+/// How far down its column the card is drawn: it follows the scrolling, and
+/// ends where the column beside it (`form` high) does. One too tall for the
+/// `view` shows its end once its start has passed.
+fn card_offset(scrolled: f32, view: f32, card: f32, form: f32) -> f32 {
+    let follow = if card > view { scrolled - (card - view) } else { scrolled };
+    follow.clamp(0.0, (form - card).max(0.0))
 }
 
 /// Discord's display-name fonts that are still offered (11 is gg sans).
@@ -645,6 +676,36 @@ impl RustCord {
         self.profile_editor.draft.tag = choice;
     }
 
+    /// Whether a theme's colours are hidden in the bio: without Nitro, on
+    /// your main profile (a server's bio is Nitro's as well).
+    fn theme_goes_in_bio(&self, guild: Option<Id>) -> bool {
+        guild.is_none() && !self.full_nitro()
+    }
+
+    /// "Main Profile" and "Per-server Profiles", and there which server's.
+    fn profile_choice(&mut self, ui: &mut Ui, t: &Theme) {
+        let guild = self.profile_editor.guild;
+        let first = self.current_guild.filter(|g| self.store.guilds.contains_key(g)).or_else(|| self.store.guild_order.first().copied());
+        let names: &[&str] = if first.is_some() { &["Main Profile", "Per-server Profiles"] } else { &["Main Profile"] };
+        if let Some(tab) = super::server_settings::tabs(ui, t, names, usize::from(guild.is_some())) {
+            self.choose_profile(first.filter(|_| tab == 1));
+        }
+        let Some(guild) = self.profile_editor.guild else { return };
+        ui.add_space(16.0);
+        ui.label(RichText::new(crate::i18n::tr("Use a different profile in each of your servers. What you leave out comes from your main one.")).size(14.0).color(t.text_muted));
+        ui.add_space(12.0);
+        let name_of = |g: Id| self.store.guilds.get(&g).map(|g| g.guild.name.clone()).unwrap_or_default();
+        let mut choice = guild;
+        super::select::Select::from_id_salt("profile_editor_which").width(ui.available_width().min(FORM_W)).height(320.0).selected_text(name_of(guild)).show_ui(ui, |ui| {
+            for g in &self.store.guild_order {
+                super::select::option_value(ui, &mut choice, *g, name_of(*g));
+            }
+        });
+        if choice != guild {
+            self.choose_profile(Some(choice));
+        }
+    }
+
     pub(super) fn profiles_tab(&mut self, ui: &mut Ui, t: &Theme) {
         super::settings::heading(ui, t, "Profiles");
         let Some(me) = self.store.me_id() else {
@@ -656,6 +717,8 @@ impl RustCord {
             let owned = self.profile_editor.owned.take();
             self.reset_profile_editor(ProfileEditor { owned, ..Default::default() });
         }
+        self.profile_choice(ui, t);
+        ui.add_space(8.0);
         let guild = self.profile_editor.guild;
         let key = (me, guild);
         // The boxes start from your profile, so wait for it: boxes filled
@@ -706,24 +769,32 @@ impl RustCord {
             shown.effect_product = None;
         }
 
-        const SIDE: f32 = 232.0;
-        const GAP: f32 = 24.0;
-        let card_w = (ui.available_width() - SIDE - GAP).clamp(300.0, 400.0);
+        const GAP: f32 = 32.0;
+        let card_w = (ui.available_width() - FORM_W - GAP).clamp(300.0, 400.0);
+        let heights = egui::Id::new("profile_editor_heights");
+        let (card_h, form_h): (f32, f32) = ui.data(|d| d.get_temp(heights)).unwrap_or_default();
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
-            let switched = ui
-                .vertical(|ui| {
-                    ui.set_width(SIDE);
-                    self.profile_tiles(ui, t, &shown)
-                })
-                .inner;
-            // (Not once the dropdown has moved on to another profile.)
-            if !switched {
-                ui.add_space(GAP);
-                ui.vertical(|ui| {
-                    ui.set_width(card_w);
-                    self.profile_editor_card(ui, card_w, &mut shown.profile, shown.banner.as_deref(), &shown.avatar);
-                });
+            let top = ui.cursor().top();
+            let form = ui.vertical(|ui| {
+                ui.set_width(FORM_W);
+                self.profile_form(ui, t, &shown);
+            });
+            ui.add_space(GAP);
+            // (A frame reaches out over the card: that needs room above it.)
+            let above = if shown.draft.frame.is_some() { 72.0 } else { 16.0 };
+            let clip = ui.clip_rect();
+            let card = ui.vertical(|ui| {
+                ui.set_width(card_w);
+                // (Level with the first box's label; a frame, clear of the tabs.)
+                let start = if shown.draft.frame.is_some() { 40.0 } else { 16.0 };
+                ui.add_space(start + card_offset(clip.top() + above - top - start, clip.height() - above - 32.0, card_h, form_h - start));
+                ui.scope(|ui| self.profile_editor_card(ui, card_w, &mut shown.profile, shown.banner.as_deref(), &shown.avatar)).response.rect.height()
+            });
+            let now = (card.inner, form.response.rect.height());
+            if now != (card_h, form_h) {
+                ui.data_mut(|d| d.insert_temp(heights, now));
+                ui.ctx().request_repaint();
             }
         });
         if self.profile_editor.key == Some(key) {
@@ -737,7 +808,13 @@ impl RustCord {
                 self.profile_editor.draft = self.profile_editor.original.clone();
                 self.forget_unused_pictures();
             } else if save && self.profile_editor.sending.is_none() {
-                self.start_profile_save(key);
+                // (Discord counts the hidden colours too.)
+                let over = full_bio(&self.profile_editor.draft, self.theme_goes_in_bio(guild)).chars().count().saturating_sub(bio_limit(&self.store.apex));
+                if over > 0 {
+                    self.toast(crate::i18n::trf("Your bio is {n} characters too long.", &[("n", &over)]), true);
+                } else {
+                    self.start_profile_save(key);
+                }
             }
         }
         self.profile_picker_ui(ui.ctx(), t);
@@ -748,7 +825,7 @@ impl RustCord {
     fn current_draft(&self, (me, guild): (Id, Option<Id>)) -> Draft {
         let (Some(user), Some(Ok(profile))) = (self.store.me.as_ref(), self.profiles.get(&(me, guild))) else { return Draft::default() };
         let nick = guild.and_then(|g| self.store.members.get(&(g, me))).and_then(|m| m.nick.clone()).or_else(|| profile.guild_member.as_ref().and_then(|m| m.nick.clone()));
-        current(user, nick, profile, guild)
+        current(user, nick, profile, guild, self.theme_goes_in_bio(guild))
     }
 
     /// Builds the card the draft makes of `key`'s profile.
@@ -775,8 +852,9 @@ impl RustCord {
     /// Save: the requests go one after the other, as Discord web sends them.
     fn start_profile_save(&mut self, key: (Id, Option<Id>)) {
         let worn = self.profiles.get(&key).and_then(|r| r.as_ref().ok()).and_then(|p| if key.1.is_some() { p.guild_member_profile.as_ref() } else { p.user_profile.as_ref() }).and_then(|m| m.collectibles.clone()).unwrap_or_default();
+        let hidden = self.theme_goes_in_bio(key.1);
         let e = &mut self.profile_editor;
-        e.steps = save_steps(key.1, &e.original, &e.draft, &worn);
+        e.steps = save_steps(key.1, &e.original, &e.draft, &worn, hidden);
         e.failed = false;
         self.send_next_profile_step();
     }
@@ -881,25 +959,60 @@ impl RustCord {
         self.send_next_profile_step();
     }
 
-    /// The left column: which profile, then a tile for each thing about its
-    /// looks. Returns true when the dropdown switched to another profile.
-    fn profile_tiles(&mut self, ui: &mut Ui, t: &Theme, shown: &Preview) -> bool {
+    /// What the profile says: name, pronouns and bio.
+    fn profile_words(&mut self, ui: &mut Ui, t: &Theme) {
         let guild = self.profile_editor.guild;
-        let mut choice = guild;
-        let main = crate::i18n::tr("Main Profile");
-        let name_of = |g: Id| self.store.guilds.get(&g).map(|g| g.guild.name.clone()).unwrap_or_default();
-        super::select::Select::from_id_salt("profile_editor_which").width(ui.available_width()).height(320.0).selected_text(guild.map_or_else(|| main.to_string(), name_of)).show_ui(ui, |ui| {
-            super::select::option_value(ui, &mut choice, None, main);
-            for g in &self.store.guild_order {
-                super::select::option_value(ui, &mut choice, Some(*g), name_of(*g));
-            }
+        let server = guild.is_some();
+        let username = self.store.me.as_ref().map(|m| m.display_name().to_string()).unwrap_or_default();
+        let can_name = guild.is_none_or(|g| self.store.guild_perms(g) & discord::model::permissions::CHANGE_NICKNAME != 0);
+        let id = egui::Id::new("profile_form_name");
+        let label = if server { "Server Nickname" } else { "Display Name" };
+        field(ui, t, label, None, id, |ui| {
+            ui.add_enabled_ui(can_name, |ui| {
+                let r = ui.add(TextEdit::singleline(&mut self.profile_editor.draft.name).id(id).frame(false).char_limit(32).hint_text(username).desired_width(f32::INFINITY));
+                super::a11y(&r, egui::WidgetType::TextEdit, crate::i18n::tr(label));
+            });
         });
-        if choice != guild {
-            self.choose_profile(choice);
-            return self.profile_editor.guild != guild;
+        let id = egui::Id::new("profile_form_pronouns");
+        field(ui, t, "Pronouns", None, id, |ui| {
+            let r = ui.add(TextEdit::singleline(&mut self.profile_editor.draft.pronouns).id(id).frame(false).char_limit(40).hint_text(crate::i18n::tr("Add your pronouns")).desired_width(f32::INFINITY));
+            super::a11y(&r, egui::WidgetType::TextEdit, crate::i18n::tr("Pronouns"));
+        });
+        // (As in Discord, a server bio is Nitro's: without it the card shows
+        // the bio it has.)
+        if server && !self.full_nitro() {
+            return;
         }
+        let hint = crate::i18n::tr(self.profile_editor.bio_hint());
+        let theme = full_bio(&Draft { bio: String::new(), ..self.profile_editor.draft.clone() }, self.theme_goes_in_bio(guild)).chars().count();
+        let limit = bio_limit(&self.store.apex).saturating_sub(theme);
+        let mut emoji = None;
+        field(ui, t, if server { "Server Bio" } else { "Bio" }, Some((self.profile_editor.draft.bio.trim().chars().count(), limit)), bio_id(), |ui| {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                // (The button, the gap, and the text box's own margins.)
+                let w = ui.available_width() - 36.0;
+                let r = ui.add(TextEdit::multiline(&mut self.profile_editor.draft.bio).id(bio_id()).frame(false).desired_rows(4).desired_width(w).hint_text(hint).char_limit(limit));
+                super::a11y(&r, egui::WidgetType::TextEdit, crate::i18n::tr("Bio"));
+                let (r, resp) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
+                super::a11y(&resp, egui::WidgetType::Button, crate::i18n::tr("Emoji"));
+                ui.painter().text(r.center(), Align2::CENTER_CENTER, icon::EMOJI, icon_font(18.0), if resp.hovered() { t.header_primary } else { t.interactive_normal });
+                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    emoji = Some(r.left_bottom());
+                }
+            });
+        });
+        if let Some(at) = emoji {
+            self.open_emoji_picker(crate::features::PickerTarget::ProfileBio, at);
+        }
+    }
 
-        let mut open: Option<(Tile, egui::Pos2)> = None;
+    /// The left column: the profile's words, then a tile for each thing about
+    /// its looks.
+    fn profile_form(&mut self, ui: &mut Ui, t: &Theme, shown: &Preview) {
+        self.profile_words(ui, t);
+        let guild = self.profile_editor.guild;
+        let mut open: Option<(Tile, Rect)> = None;
         let half = vec2((ui.available_width() - 8.0) / 2.0, 100.0);
         let user = &shown.profile.user;
         let server = guild.is_some();
@@ -911,7 +1024,7 @@ impl RustCord {
             ui.painter().circle_filled(pos2(r.left() + 22.0, r.center().y), 12.0, overlay(0.2));
             ui.painter().rect_filled(Rect::from_min_size(pos2(r.left() + 42.0, r.center().y - 6.0), vec2(r.width() * 0.5, 12.0)), 6.0, overlay(0.2));
             if resp.clicked() {
-                open = Some((Tile::Nameplate, r.left_bottom()));
+                open = Some((Tile::Nameplate, r));
             }
         }
 
@@ -921,7 +1034,7 @@ impl RustCord {
             let (r, resp) = tile(ui, half, crate::i18n::tr("Change Avatar"), false);
             super::paint_avatar(ui, Rect::from_center_size(r.center(), vec2(72.0, 72.0)), Some(super::anim(&shown.avatar)), user.display_name());
             if resp.clicked() {
-                open = Some((Tile::Avatar, r.left_bottom()));
+                open = Some((Tile::Avatar, r));
             }
             let (r, resp) = tile(ui, half, crate::i18n::tr("Change Decoration"), false);
             match &shown.decoration {
@@ -929,7 +1042,7 @@ impl RustCord {
                 None => plus(ui, t, r.center()),
             }
             if resp.clicked() {
-                open = Some((Tile::Decoration, r.left_bottom()));
+                open = Some((Tile::Decoration, r));
             }
         });
 
@@ -938,32 +1051,38 @@ impl RustCord {
         let name = shown.profile.guild_member.as_ref().filter(|_| server).and_then(|m| m.nick.as_deref()).unwrap_or_else(|| user.display_name());
         super::paint_styled_name(&ui.painter_at(r.shrink(4.0)), r.center(), Align2::CENTER_CENTER, name, crate::style::medium(20.0), user, t.header_primary);
         if resp.clicked() {
-            open = Some((Tile::NameStyle, r.left_bottom()));
+            open = Some((Tile::NameStyle, r));
         }
 
-        tile_title(ui, t, "Theme & Banner", true);
+        tile_title(ui, t, "Profile Theme", true);
+        let theme = shown.profile.theme_colors();
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            let (r, resp) = tile(ui, half, crate::i18n::tr("Profile Theme"), false);
-            if let Some([a, b]) = shown.draft.theme {
-                ui.painter().rect_filled(Rect::from_min_max(r.min, pos2(r.right(), r.center().y)), egui::Rounding { nw: 8.0, ne: 8.0, sw: 0.0, se: 0.0 }, rgb(a));
-                ui.painter().rect_filled(Rect::from_min_max(pos2(r.left(), r.center().y), r.max), egui::Rounding { nw: 0.0, ne: 0.0, sw: 8.0, se: 8.0 }, rgb(b));
-            }
-            for y in [r.top() + 18.0, r.bottom() - 18.0] {
-                ui.painter().rect_stroke(Rect::from_center_size(pos2(r.center().x, y), vec2(22.0, 22.0)), 6.0, Stroke::new(2.0_f32, Color32::WHITE));
-            }
-            if resp.clicked() {
-                open = Some((Tile::Theme, r.left_bottom()));
-            }
-            let (r, resp) = tile(ui, half, crate::i18n::tr("Change Banner"), false);
-            match &shown.banner {
-                Some(uri) => super::paint_cover(ui, r, &super::anim(uri), egui::Rounding::same(8.0)),
-                None => plus(ui, t, r.center()),
-            }
-            if resp.clicked() {
-                open = Some((Tile::Banner, r.left_bottom()));
+            for (which, label, colour) in [(Tile::Primary, "Primary", theme.map(|c| c.0)), (Tile::Accent, "Accent", theme.map(|c| c.1))] {
+                ui.vertical(|ui| {
+                    ui.set_width(half.x);
+                    let label = crate::i18n::tr(label);
+                    let (r, resp) = swatch(ui, t, vec2(half.x, 56.0), colour, label);
+                    ui.add_space(2.0);
+                    ui.vertical_centered(|ui| ui.label(RichText::new(label).size(12.0).color(t.header_secondary)));
+                    if resp.clicked() {
+                        open = Some((which, r));
+                    }
+                });
             }
         });
+
+        tile_title(ui, t, "Banner", true);
+        // (A banner's own shape, 17 : 6.)
+        let w = ui.available_width();
+        let (r, resp) = tile(ui, vec2(w, (w * 6.0 / 17.0).round()), crate::i18n::tr("Change Banner"), false);
+        match &shown.banner {
+            Some(uri) => super::paint_cover(ui, r, &super::anim(uri), egui::Rounding::same(8.0)),
+            None => plus(ui, t, r.center()),
+        }
+        if resp.clicked() {
+            open = Some((Tile::Banner, r));
+        }
 
         tile_title(ui, t, "Profile Effect & Frame", server);
         ui.horizontal(|ui| {
@@ -974,7 +1093,7 @@ impl RustCord {
                 None => plus(ui, t, r.center()),
             }
             if resp.clicked() {
-                open = Some((Tile::Effect, r.left_bottom()));
+                open = Some((Tile::Effect, r));
             }
             let (r, resp) = tile(ui, half, crate::i18n::tr("Change Frame"), false);
             match self.frame_tile_picture(shown.draft.frame.as_ref()) {
@@ -982,7 +1101,7 @@ impl RustCord {
                 None => plus(ui, t, r.center()),
             }
             if resp.clicked() {
-                open = Some((Tile::Frame, r.left_bottom()));
+                open = Some((Tile::Frame, r));
             }
         });
 
@@ -993,15 +1112,15 @@ impl RustCord {
 
         if let Some((which, at)) = open {
             // As in Discord: a server's profile needs Nitro throughout; your
-            // main one for the name style, theme and banner.
-            let needs_nitro = server || matches!(which, Tile::NameStyle | Tile::Theme | Tile::Banner);
+            // main one for the name style and banner. (A theme without it goes
+            // into the bio: see `theme_menu`.)
+            let needs_nitro = server || matches!(which, Tile::NameStyle | Tile::Banner);
             if needs_nitro && !self.full_nitro() {
                 self.toast(crate::i18n::tr("You need Nitro to change this."), true);
             } else {
-                self.profile_editor.picker = Some((which, at + vec2(0.0, 4.0), ui.ctx().cumulative_pass_nr()));
+                self.profile_editor.picker = Some((which, at, ui.ctx().cumulative_pass_nr()));
             }
         }
-        false
     }
 
     /// The popup of the tile that was clicked.
@@ -1017,12 +1136,17 @@ impl RustCord {
             }
         }
         let mut done = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
-        let area = egui::Area::new(egui::Id::new("profile_editor_picker")).order(Order::Tooltip).fixed_pos(at).constrain(true).show(ctx, |ui| {
+        // Under its tile, or over it where that has no room (by its height so
+        // far; the colour picker's, the tallest, until it has one).
+        let id = egui::Id::new("profile_editor_picker");
+        let height = ctx.memory(|m| m.area_rect(id)).filter(|_| ctx.cumulative_pass_nr() > opened + 1).map_or(340.0, |r| r.height());
+        let (at, pivot) = if at.bottom() + 4.0 + height > ctx.screen_rect().bottom() && at.top() - 4.0 > height { (at.left_top() - vec2(0.0, 4.0), Align2::LEFT_BOTTOM) } else { (at.left_bottom() + vec2(0.0, 4.0), Align2::LEFT_TOP) };
+        let area = egui::Area::new(id).order(Order::Tooltip).pivot(pivot).fixed_pos(at).constrain(true).show(ctx, |ui| {
             Frame::none().fill(t.bg_floating).rounding(8.0).stroke(Stroke::new(1.0_f32, t.border_subtle)).inner_margin(Margin::same(8.0)).show(ui, |ui| {
-                ui.set_width(if collectible { 328.0 } else { 232.0 });
+                ui.set_width(if collectible { 328.0 } else { 248.0 });
                 match which {
                     Tile::Avatar | Tile::Banner => done |= self.picture_menu(ui, t, which),
-                    Tile::Theme => self.theme_menu(ui, t),
+                    Tile::Primary | Tile::Accent => self.theme_menu(ui, t, which == Tile::Accent),
                     Tile::NameStyle => self.name_style_menu(ui, t),
                     Tile::Decoration | Tile::Effect | Tile::Frame | Tile::Nameplate => done |= self.cosmetic_menu(ui, t, which),
                 }
@@ -1103,20 +1227,38 @@ impl RustCord {
         }
     }
 
-    fn theme_menu(&mut self, ui: &mut Ui, t: &Theme) {
+    /// The picker of one of the theme's two colours.
+    fn theme_menu(&mut self, ui: &mut Ui, t: &Theme, accent: bool) {
+        let guild = self.profile_editor.guild;
+        // Without Nitro the colours are FakeProfileThemes' to show.
+        let hidden = self.theme_goes_in_bio(guild);
+        if hidden && self.rencord.enabled(fake_profile_themes::ID).is_none() {
+            ui.label(RichText::new(crate::i18n::tr("Profile colours are a Nitro perk. Rencord's FakeProfileThemes does without: it hides them in your bio, and only people with that plugin, or Vencord's, see them.")).size(14.0).color(t.text_normal));
+            ui.add_space(12.0);
+            if super::settings::primary_button(ui, t, "Turn On FakeProfileThemes").clicked() {
+                if let Some(i) = self.rencord.entries().iter().position(|e| e.meta.id == fake_profile_themes::ID) {
+                    self.switch_plugin(i, true);
+                }
+            }
+            return;
+        }
         // (Starting from the colours the card shows, your main ones on a server.)
         let shown = self.profile_editor.preview.as_ref().and_then(|p| p.profile.theme_colors());
-        let server = self.profile_editor.guild.is_some();
+        let avatar = self.profile_editor.preview.as_ref().map(|p| super::profile::avatar_colours(ui.ctx(), &p.profile.user)).unwrap_or_default();
         let d = &mut self.profile_editor.draft;
         let mut colours = d.theme.or(shown.map(|(a, b)| [a, b])).unwrap_or([BRAND, BRAND]);
-        let primary = colour_picker(ui, t, "Primary", &mut colours[0]);
-        let accent = colour_picker(ui, t, "Accent", &mut colours[1]);
-        if primary || accent {
+        if colour_picker(ui, t, egui::Id::new(("profile_theme", accent)), &mut colours[usize::from(accent)], &avatar) {
             d.theme = Some(colours);
         }
-        // Discord offers going back to the main profile's theme on a server only.
-        if server && d.theme.is_some() && super::settings::secondary_button(ui, t, "Reset Theme").clicked() {
-            d.theme = None;
+        if d.theme.is_some() {
+            ui.add_space(12.0);
+            if super::settings::secondary_button(ui, t, if guild.is_some() { "Reset Theme" } else { "Remove Theme" }).clicked() {
+                d.theme = None;
+            }
+        }
+        if hidden {
+            ui.add_space(8.0);
+            ui.label(RichText::new(crate::i18n::tr("Hidden in your bio. Only people with FakeProfileThemes see them.")).size(12.0).color(t.text_muted));
         }
     }
 
@@ -1148,8 +1290,9 @@ impl RustCord {
             // A gradient takes two colours, the others one.
             let first = style.colors.first().copied().unwrap_or(BRAND);
             style.colors.resize(if style.effect_id == 2 { 2 } else { 1 }, first);
-            for colour in &mut style.colors {
-                changed |= colour_picker(ui, t, "Colour", colour);
+            for (i, colour) in style.colors.iter_mut().enumerate() {
+                changed |= colour_picker(ui, t, egui::Id::new(("profile_name_colour", i)), colour, &[]);
+                ui.add_space(12.0);
             }
         });
         let removed = (was_set || changed) && super::settings::secondary_button(ui, t, "Remove Style").clicked();
@@ -1243,7 +1386,7 @@ mod tests {
     fn a_new_frame_replaces_only_the_old_one() {
         let worn = [ProfileCollectible { sku_id: Id(7), kind: 1 }, ProfileCollectible { sku_id: Id(8), kind: 3 }];
         let was = Draft { effect: Some(cosmetic(7)), frame: Some(cosmetic(8)), ..Default::default() };
-        let sent = |frame| save_steps(None, &was, &Draft { frame, ..was.clone() }, &worn);
+        let sent = |frame| save_steps(None, &was, &Draft { frame, ..was.clone() }, &worn, false);
         assert_eq!(sent(Some(cosmetic(9))), [Step::Patch { tag: "pe:profile", path: "/users/@me/profile".into(), body: json!({ "collectibles_sku_ids": ["7", "9"] }), sum: None }]);
         assert_eq!(sent(None), [Step::Patch { tag: "pe:profile", path: "/users/@me/profile".into(), body: json!({ "collectibles_sku_ids": ["7"] }), sum: None }]);
     }
@@ -1275,7 +1418,7 @@ mod tests {
         // (Not the cropped one the body brings: web sums the file on picking it.)
         let new = |avatar, banner| Draft { avatar, banner, ..Default::default() };
         let sent = |guild, now: &Draft| -> Vec<Option<String>> {
-            let steps = save_steps(guild, &Draft::default(), now, &[]);
+            let steps = save_steps(guild, &Draft::default(), now, &[], false);
             steps.into_iter().map(|s| if let Step::Patch { path, sum, .. } = s { picture_md5(&path, sum).map(|h| h.1) } else { None }).collect()
         };
         let both = new(Some(Some(picture("a"))), Some(Some(picture("b"))));
@@ -1289,10 +1432,10 @@ mod tests {
     #[test]
     fn nothing_changed_sends_nothing() {
         let was = Draft { name: "Crab".into(), bio: "hi".into(), ..Default::default() };
-        assert!(save_steps(None, &was, &was.clone(), &[]).is_empty());
+        assert!(save_steps(None, &was, &was.clone(), &[], false).is_empty());
         // (Spaces Discord's boxes trim away change nothing either.)
         let spaced = Draft { name: "Crab ".into(), bio: " hi".into(), ..was.clone() };
-        assert!(save_steps(None, &was, &spaced, &[]).is_empty());
+        assert!(save_steps(None, &was, &spaced, &[], false).is_empty());
     }
 
     #[test]
@@ -1311,7 +1454,7 @@ mod tests {
             ..was.clone()
         };
         let worn = [ProfileCollectible { sku_id: Id(7), kind: 1 }, ProfileCollectible { sku_id: Id(30), kind: 3 }];
-        let sent: Vec<Step> = save_steps(None, &was, &now, &worn).into();
+        let sent: Vec<Step> = save_steps(None, &was, &now, &worn, false).into();
         assert_eq!(sent.len(), 2);
         assert_eq!(sent[0], Step::Patch { tag: "pe:user", path: "/users/@me".into(), body: json!({ "global_name": "", "avatar": "data:image/png;base64,AA==", "avatar_decoration_sku_id": "10", "nameplate_sku_id": null }), sum: Some("sum of bytes://a".into()) });
         // The frame stays; the new effect takes the old one's place.
@@ -1331,7 +1474,7 @@ mod tests {
     fn a_new_avatar_brings_its_description() {
         let named = Picture { description: Some("cat, added today".into()), ..picture("bytes://c") };
         for guild in [None, Some(Id(5))] {
-            let sent: Vec<Step> = save_steps(guild, &Draft::default(), &Draft { avatar: Some(Some(named.clone())), ..Default::default() }, &[]).into();
+            let sent: Vec<Step> = save_steps(guild, &Draft::default(), &Draft { avatar: Some(Some(named.clone())), ..Default::default() }, &[], false).into();
             assert_eq!(body(&sent[0]), &json!({ "avatar": "data:image/png;base64,AA==", "avatar_description": "cat, added today" }));
         }
     }
@@ -1339,7 +1482,7 @@ mod tests {
     #[test]
     fn a_recent_avatar_is_worn_by_its_id() {
         let now = Draft { avatar: Some(Some(Picture { recent: Some(Id(44)), ..picture("bytes://r") })), ..Default::default() };
-        let sent: Vec<Step> = save_steps(None, &Draft::default(), &now, &[]).into();
+        let sent: Vec<Step> = save_steps(None, &Draft::default(), &now, &[], false).into();
         assert_eq!(body(&sent[0]), &json!({ "avatar_id": "44" }));
     }
 
@@ -1347,7 +1490,7 @@ mod tests {
     fn a_server_profile_uses_the_servers_endpoints() {
         let was = Draft { theme: Some([1, 2]), ..Default::default() };
         let now = Draft { name: "Nick".into(), pronouns: "they/them".into(), nameplate: Some(cosmetic(4)), theme: None, ..Default::default() };
-        let sent: Vec<Step> = save_steps(Some(Id(5)), &was, &now, &[]).into();
+        let sent: Vec<Step> = save_steps(Some(Id(5)), &was, &now, &[], false).into();
         assert_eq!(sent[0], Step::Patch { tag: "pe:user", path: "/guilds/5/members/@me".into(), body: json!({ "nick": "Nick" }), sum: None });
         // (Back to the main profile's theme.)
         assert_eq!(sent[1], Step::Patch { tag: "pe:profile", path: "/guilds/5/profile/@me".into(), body: json!({ "pronouns": "they/them", "theme_colors": [null, null] }), sum: None });
@@ -1356,17 +1499,17 @@ mod tests {
     #[test]
     fn a_cleared_nickname_is_sent_empty() {
         let was = Draft { name: "Nick".into(), ..Default::default() };
-        let sent: Vec<Step> = save_steps(Some(Id(5)), &was, &Draft::default(), &[]).into();
+        let sent: Vec<Step> = save_steps(Some(Id(5)), &was, &Draft::default(), &[], false).into();
         assert_eq!(body(&sent[0]), &json!({ "nick": "" }));
     }
 
     #[test]
     fn a_name_style_is_sent_whole_and_cleared_whole() {
         let styled = Draft { style: Some(DisplayNameStyle { font_id: 3, effect_id: 2, colors: vec![1, 2] }), ..Default::default() };
-        let sent: Vec<Step> = save_steps(None, &Draft::default(), &styled, &[]).into();
+        let sent: Vec<Step> = save_steps(None, &Draft::default(), &styled, &[], false).into();
         assert_eq!(sent.len(), 1);
         assert_eq!(body(&sent[0]), &json!({ "display_name_font_id": 3, "display_name_effect_id": 2, "display_name_colors": [1, 2] }));
-        let cleared: Vec<Step> = save_steps(None, &styled, &Draft::default(), &[]).into();
+        let cleared: Vec<Step> = save_steps(None, &styled, &Draft::default(), &[], false).into();
         assert_eq!(body(&cleared[0]), &json!({ "display_name_font_id": null, "display_name_effect_id": null, "display_name_colors": null }));
     }
 
@@ -1374,7 +1517,7 @@ mod tests {
     fn a_new_server_tag_is_saved_last() {
         let was = Draft { tag: Some(Id(3)), ..Default::default() };
         let now = Draft { bio: "x".into(), tag: None, ..Default::default() };
-        let sent: Vec<Step> = save_steps(None, &was, &now, &[]).into();
+        let sent: Vec<Step> = save_steps(None, &was, &now, &[], false).into();
         assert_eq!(sent.last(), Some(&Step::Tag(None)));
         assert_eq!(server_tag_body(None), json!({ "identity_guild_id": null, "identity_enabled": false }));
         assert_eq!(server_tag_body(Some(Id(3))), json!({ "identity_guild_id": "3", "identity_enabled": true }));
@@ -1410,5 +1553,26 @@ mod tests {
         // Refused again after you solved it: an error, not another round.
         assert!(captcha_for(error, true).is_none());
         assert!(captcha_for("Discord returned 400: {}", false).is_none());
+    }
+
+    /// Without Nitro the theme goes with the bio, and only a change of either is sent.
+    #[test]
+    fn a_theme_without_nitro_is_saved_in_the_bio() {
+        let was = Draft { bio: "hello ".into(), theme: Some([1, 2]), ..Default::default() };
+        let bio = |now: &Draft| save_steps(None, &was, now, &[], true).iter().map(|s| body(s).clone()).collect::<Vec<_>>();
+        assert!(bio(&was).is_empty());
+        let coloured = Draft { theme: Some([0x5865F2, 0xFF]), ..was.clone() };
+        assert_eq!(bio(&coloured), [json!({ "bio": format!("hello{}", fake_profile_themes::hide([0x5865F2, 0xFF])) })]);
+        assert_eq!(bio(&Draft { theme: None, ..was.clone() }), [json!({ "bio": "hello" })]);
+        assert_eq!(bio(&Draft { bio: "bye".into(), ..was.clone() }), [json!({ "bio": format!("bye{}", fake_profile_themes::hide([1, 2])) })], "typing keeps the colours");
+    }
+
+    #[test]
+    fn the_card_follows_the_scrolling_as_far_as_the_form_goes() {
+        assert_eq!(card_offset(-20.0, 600.0, 500.0, 1000.0), 0.0);
+        assert_eq!(card_offset(200.0, 600.0, 500.0, 1000.0), 200.0);
+        assert_eq!(card_offset(900.0, 600.0, 500.0, 1000.0), 500.0, "their ends meet");
+        assert_eq!(card_offset(150.0, 600.0, 700.0, 1000.0), 50.0, "a tall one shows its end");
+        assert_eq!(card_offset(900.0, 600.0, 700.0, 300.0), 0.0, "a form shorter than the card");
     }
 }

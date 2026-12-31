@@ -438,8 +438,6 @@ struct CardOut {
     status_reply: Option<(ReplySource, Rect)>,
     /// One of an app's command buttons clicked.
     command: Option<String>,
-    /// Settings → Profiles: the bio's emoji button (where).
-    bio_emoji: Option<egui::Pos2>,
 }
 
 /// The boxes the card is edited through on Settings → Profiles.
@@ -447,13 +445,8 @@ struct CardEdit<'a> {
     draft: &'a mut super::profile_editor::Draft,
     banner: Option<&'a str>,
     avatar: &'a str,
-    /// Without Change Nickname a server nickname can't be typed; without
-    /// Nitro, a server bio.
+    /// Without Change Nickname a server nickname can't be typed.
     can_name: bool,
-    can_bio: bool,
-    /// The bio box's placeholder, in the reader's language.
-    bio_hint: &'a str,
-    bio_limit: usize,
 }
 
 /// How Discord quotes a custom status in the DM a reaction or reply to it
@@ -822,7 +815,16 @@ impl RustCord {
 
     /// The profile theme's two colours (0xRRGGBB), when themes are shown.
     fn theme_colors(&self, user: Id, guild: Option<Id>) -> Option<(u32, u32)> {
-        self.profile_for(user, guild)?.theme_colors().filter(|_| self.shows_profile_theme(user))
+        self.profile_colours(self.profile_for(user, guild)?).filter(|_| self.shows_profile_theme(user))
+    }
+
+    /// A profile's own two colours: Nitro's, or those hidden in its bio
+    /// (Rencord's FakeProfileThemes).
+    pub(super) fn profile_colours(&self, p: &discord::model::UserProfile) -> Option<(u32, u32)> {
+        use rencord::plugins::fake_profile_themes::{ID, NITRO_FIRST};
+        let nitro = p.theme_colors();
+        let Some(plugin) = self.rencord.enabled(ID) else { return nitro };
+        if plugin.settings.bool(NITRO_FIRST) { nitro.or(p.hidden_theme()) } else { p.hidden_theme().or(nitro) }
     }
 
     /// Whether `user`'s profile keeps its own colours: not with Discord's
@@ -982,8 +984,8 @@ impl RustCord {
     /// tallest part: the text's line (16 or 18 px), the faces (16) or the
     /// server icons (19, with their ring). Returns the full-profile tab that
     /// was clicked.
-    fn mutuals_row(&self, ui: &mut Ui, users: &[User], guilds: &[Id], friends: usize, servers: usize, bg: Color32) -> Option<u8> {
-        let t = &self.theme;
+    #[allow(clippy::too_many_arguments)]
+    fn mutuals_row(&self, ui: &mut Ui, t: &crate::style::Theme, users: &[User], guilds: &[Id], friends: usize, servers: usize, bg: Color32) -> Option<u8> {
         let mut open = None;
         let size = if friends > 0 && servers > 0 { 12.0 } else { 14.0 };
         let icons: Vec<(Option<String>, String)> = guilds
@@ -1081,8 +1083,7 @@ impl RustCord {
     /// other timed activities, a progress bar with elapsed / total time (or
     /// "for 12m"). Someone else's Spotify gets "Listen Along"; returns
     /// whether that was clicked.
-    pub(crate) fn activity_card(&self, ui: &mut Ui, a: &discord::model::Activity, owner: Id, compact: bool) -> bool {
-        let t = &self.theme;
+    fn activity_card(&self, ui: &mut Ui, t: &crate::style::Theme, a: &discord::model::Activity, owner: Id, compact: bool) -> bool {
         let mut listen = false;
         // Just a name (a bot's "Watching ETH: $2,236"): one line, no empty art box.
         let bare = a.large_image_url().is_none() && a.details.is_none() && a.state.is_none() && a.timestamps.as_ref().and_then(|ts| ts.start).is_none();
@@ -1378,7 +1379,7 @@ impl RustCord {
         let banner_color = profile
             .and_then(|p| p.accent_color())
             .map(rgb)
-            .or_else(|| profile.and_then(|p| p.theme_colors().filter(|_| self.shows_profile_theme(user.id))).map(|(a, _)| rgb(a)))
+            .or_else(|| profile.and_then(|p| self.profile_colours(p).filter(|_| self.shows_profile_theme(user.id))).map(|(a, _)| rgb(a)))
             // Discord: the avatar's dominant colour (its 128 px WebP), dark
             // grey (primary-800) until that's known.
             .or_else(|| avatar_palette(ui.ctx(), &user))
@@ -1972,7 +1973,7 @@ impl RustCord {
                     if friends > 0 || servers > 0 {
                         ui.add_space(if kind == CardKind::Panel { 8.0 } else { 12.0 });
                         let guilds: Vec<Id> = p.mutual_guilds.iter().map(|g| g.id).collect();
-                        if let Some(tab) = self.mutuals_row(ui, &p.mutual_friends, &guilds, friends, servers, bg) {
+                        if let Some(tab) = self.mutuals_row(ui, t, &p.mutual_friends, &guilds, friends, servers, bg) {
                             out.mutual_tab = Some(tab);
                         }
                     }
@@ -1994,27 +1995,7 @@ impl RustCord {
                 }
             }
 
-            // (As in Discord, a server bio is Nitro's: without it the card
-            // shows the bio it has.)
-            if let Some(e) = edit.as_deref_mut().filter(|e| e.can_bio) {
-                ui.add_space(24.0);
-                heading(ui, t, if guild.is_some() { "Server Bio" } else { "Bio" });
-                ui.add_space(6.0);
-                let id = super::profile_editor::bio_id();
-                let focused = ui.memory(|m| m.has_focus(id));
-                let stroke = if focused { Stroke::new(2.0_f32, self.theme.accent) } else { Stroke::new(1.0_f32, overlay(0.2)) };
-                Frame::none().fill(Color32::from_black_alpha(31)).stroke(stroke).rounding(8.0).inner_margin(Margin::same(6.0)).show(ui, |ui| {
-                    ui.horizontal_top(|ui| {
-                        let w = ui.available_width() - 32.0;
-                        ui.add(TextEdit::multiline(&mut e.draft.bio).id(id).frame(false).desired_rows(2).desired_width(w).hint_text(e.bio_hint).char_limit(e.bio_limit));
-                        let (r, resp) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
-                        ui.painter().text(r.center(), Align2::CENTER_CENTER, icon::EMOJI, icon_font(18.0), if resp.hovered() { t.header_primary } else { t.interactive_normal });
-                        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                            out.bio_emoji = Some(r.left_bottom());
-                        }
-                    });
-                });
-            } else if let Some(bio) = profile.and_then(|p| p.bio()).filter(|_| !crate::streamer::hides_personal()) {
+            if let Some(bio) = profile.and_then(|p| p.bio()).filter(|_| !crate::streamer::hides_personal()) {
                 // (Streamer Mode hides bios, as Discord's cards and profiles do.)
                 if expandable {
                     // Three lines, then "View Full Bio" (the full profile).
@@ -2139,7 +2120,7 @@ impl RustCord {
                 if let Some(a) = acts.first() {
                     ui.add_space(10.0);
                     let top = ui.cursor().top();
-                    out.listen_along |= self.activity_card(ui, a, user.id, true);
+                    out.listen_along |= self.activity_card(ui, t, a, user.id, true);
                     // Someone else's: React / Reply on it, as on Discord's.
                     if !is_me && !user.bot && self.profile_reply.is_none() {
                         let card = Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=ui.cursor().top());
@@ -3924,7 +3905,7 @@ impl RustCord {
                         };
                         for (i, a) in acts.iter().enumerate() {
                             let top = ui.cursor().top();
-                            listen |= self.activity_card(ui, a, user.id, false);
+                            listen |= self.activity_card(ui, &ct, a, user.id, false);
                             // Someone else's: React / Reply on each.
                             if !is_me && !user.bot && self.profile_reply.is_none() {
                                 let card = Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=ui.cursor().top());
@@ -4057,9 +4038,6 @@ impl RustCord {
         let guild = self.profile_editor.guild;
         let me = profile.user.id;
         let can_name = guild.is_none_or(|g| self.store.guild_perms(g) & discord::model::permissions::CHANGE_NICKNAME != 0);
-        let can_bio = guild.is_none() || self.full_nitro();
-        let bio_hint = crate::i18n::tr(self.profile_editor.bio_hint());
-        let bio_limit = super::profile_editor::bio_limit(&self.store.apex);
         // The card draws what's cached: for this pass, that's the draft's
         // profile (moved in and back out, not copied).
         let key = (me, guild);
@@ -4077,7 +4055,7 @@ impl RustCord {
         let card = ui.scope(|ui| {
             let Some(Ok(shown)) = self.profiles.get(&key) else { return };
             ui.spacing_mut().item_spacing.y = 0.0;
-            let mut edit = CardEdit { draft: &mut draft, banner, avatar, can_name, can_bio, bio_hint, bio_limit };
+            let mut edit = CardEdit { draft: &mut draft, banner, avatar, can_name };
             let inset = self.card_inset(me, guild);
             out = self.profile_card(ui, w, &shown.user, guild, bg, None, CardKind::Full, inset, &mut actions, Some(&mut edit));
             Frame::none().inner_margin(Margin { left: 32.0, right: 24.0, top: 0.0, bottom: 24.0 }).show(ui, |ui| {
@@ -4112,9 +4090,6 @@ impl RustCord {
             if let UiAction::Reveal(id, k) = a {
                 self.reveal(id, k);
             }
-        }
-        if let Some(at) = out.bio_emoji {
-            self.open_emoji_picker(crate::features::PickerTarget::ProfileBio, at);
         }
         if let Some(at) = out.tag_picker {
             self.tag_picker = if self.tag_picker.is_some() { None } else { Some(at + vec2(0.0, 6.0)) };
@@ -4600,15 +4575,20 @@ impl RustCord {
 /// A user's avatar colour as Discord picks it for a banner-less profile
 /// (see `palette`); asks for the picture until it's decoded.
 fn avatar_palette(ctx: &egui::Context, user: &User) -> Option<Color32> {
+    avatar_colours(ctx, user).first().copied().map(rgb)
+}
+
+/// The avatar's two main colours (none until its picture is here).
+pub(super) fn avatar_colours(ctx: &egui::Context, user: &User) -> Vec<u32> {
     let uri = match &user.avatar {
         Some(h) => format!("https://cdn.discordapp.com/avatars/{}/{h}.webp?size=128", user.id),
         None => user.avatar_or_default(128),
     };
-    if let Some([r, g, b]) = crate::palette::get(&uri) {
-        return Some(Color32::from_rgb(r, g, b));
+    if let Some(pair) = crate::palette::get_pair(&uri) {
+        return pair.map(|[r, g, b]| u32::from_be_bytes([0, r, g, b])).to_vec();
     }
     let _ = ctx.try_load_image(&uri, egui::SizeHint::default());
-    None
+    Vec::new()
 }
 
 /// A full-profile section heading as Discord sets it: 12 px medium on a

@@ -614,6 +614,9 @@ pub struct ProfileMeta {
     pub banner: Option<String>,
     pub accent_color: Option<u32>,
     pub theme_colors: Option<Vec<u32>>,
+    /// Theme colours that came hidden in the bio (Rencord's FakeProfileThemes).
+    #[serde(skip)]
+    pub hidden_theme: Option<[u32; 2]>,
     pub profile_effect: Option<ProfileEffectRef>,
     /// The collectibles the profile wears (its effect and frame).
     pub collectibles: Option<Vec<ProfileCollectible>>,
@@ -879,6 +882,12 @@ impl UserProfile {
             .and_then(|p| p.theme_colors.clone())
             .or_else(|| self.user_profile.as_ref().and_then(|p| p.theme_colors.clone()))?;
         Some((*c.first()?, *c.get(1).or(c.first())?))
+    }
+
+    /// The theme hidden in the bio that shows (`theme_colors` has Nitro's).
+    pub fn hidden_theme(&self) -> Option<(u32, u32)> {
+        let [a, b] = self.guild_member_profile.as_ref().and_then(|p| p.hidden_theme).or_else(|| self.user_profile.as_ref().and_then(|p| p.hidden_theme))?;
+        Some((a, b))
     }
 
     /// "Game Collection": favourite games first, then current, then played.

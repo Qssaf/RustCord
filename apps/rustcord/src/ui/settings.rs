@@ -1041,7 +1041,12 @@ impl RustCord {
         }
         // (A key being recorded is forgotten with its page, or Escape would stay taken.)
         let shown = egui::Id::new("settings_tab_shown");
-        if ctx.data(|d| d.get_temp::<SettingsTab>(shown)).is_some_and(|tab| tab != self.settings_tab) {
+        if let Some(tab) = ctx.data(|d| d.get_temp::<SettingsTab>(shown)).filter(|tab| *tab != self.settings_tab) {
+            // As in Discord, a profile with unsaved changes isn't left.
+            if tab == SettingsTab::Profiles && self.profile_editor.waits_for_you() {
+                self.settings_tab = tab;
+                super::server_settings::nag_save_bar(ctx);
+            }
             stop_key_recordings(ctx);
         }
         ctx.data_mut(|d| d.insert_temp(shown, self.settings_tab));
@@ -1338,7 +1343,9 @@ impl RustCord {
         if self.settings_tab != SettingsTab::Nitro {
             self.let_go_of_nitro_pictures(ctx);
         }
-        if close {
+        if close && self.settings_tab == SettingsTab::Profiles && self.profile_editor.waits_for_you() {
+            super::server_settings::nag_save_bar(ctx);
+        } else if close {
             self.close_settings(ctx);
         }
     }

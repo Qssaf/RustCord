@@ -1078,6 +1078,20 @@ pub fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
+/// Colours hidden in a profile's bio are kept beside it: its text is shown,
+/// and edited, without them.
+fn take_hidden_themes(p: &mut discord::model::UserProfile) {
+    use rencord::plugins::fake_profile_themes::split;
+    for meta in [&mut p.user_profile, &mut p.guild_member_profile].into_iter().flatten() {
+        if let Some((bio, theme @ Some(_))) = meta.bio.as_deref().map(split) {
+            (meta.bio, meta.hidden_theme) = (Some(bio), theme);
+        }
+    }
+    if let Some(bio) = &mut p.user.bio {
+        *bio = split(bio).0;
+    }
+}
+
 impl RustCord {
     pub fn new(cc: &eframe::CreationContext, demo: bool, backend: Backend, launch: Launch) -> Self {
         crate::diagnostics::trim_after_graphics_setup();
@@ -3003,6 +3017,9 @@ impl RustCord {
                 self.set_status(&status, None);
             }
             Event::Profile { user, guild, view, mut result } => {
+                if let Ok(p) = &mut result {
+                    take_hidden_themes(p);
+                }
                 if view == ProfileView::Full && Some(user) == self.store.me_id() {
                     self.board.loaded(result.as_ref().map(|p| p.widgets.as_slice()).map_err(String::as_str));
                 }

@@ -164,7 +164,9 @@ fn profile(user_id: u64, guild: Option<u64>) -> Value {
     json!({
         "user": user(user_id),
         "user_profile": {
-            "bio": bio, "pronouns": pronouns, "accent_color": accent,
+            // (Corro's bio hides a theme, for FakeProfileThemes to show.)
+            "bio": if user_id == CORRO { format!("{bio}{}", rencord::plugins::fake_profile_themes::hide([0xEB459E, 0x3C1053])) } else { bio.to_string() },
+            "pronouns": pronouns, "accent_color": accent,
             // You wear an effect and a frame from Discord's shop.
             "profile_effect": (user_id == ME).then(|| json!({ "id": EFFECT, "sku_id": EFFECT })),
             "collectibles": (user_id == ME).then(|| json!([{ "sku_id": EFFECT, "type": 1 }, { "sku_id": FRAME, "type": 3 }])),

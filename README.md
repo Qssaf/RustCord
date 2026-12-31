@@ -783,6 +783,7 @@ native hooks at the same points instead, and popular plugins are ported to them 
 | petpet | petpet | `/petpet` makes a GIF of a hand patting someone's avatar or a picture. It waits in the message box for you to send. |
 | FixSpotifyEmbeds | FixSpotifyEmbeds | Spotify's players in chat, which are very loud, play at a volume you set. |
 | NoProfileThemes | NoProfileThemes | Everyone's profile but your own is drawn in your theme's colours instead of their Nitro ones. |
+| FakeProfileThemes | FakeProfileThemes | Profile colours without Nitro: they're hidden in your bio, where people with this plugin or Vencord's see them, and you see theirs. |
 | CopyUserURLs | CopyUserURLs | Copy a user profile link from their context menu. |
 | CopyEmojiMarkdown | CopyEmojiMarkdown | Copy the markup of custom emoji from the emoji picker. |
 | VoiceDownload | VoiceDownload | Open the audio file of a voice message in your browser. |

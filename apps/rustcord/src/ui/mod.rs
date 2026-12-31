@@ -116,6 +116,7 @@ pub mod import_page;
 pub mod permissions_view;
 pub mod view_icons;
 pub mod picture_in_picture;
+mod colour_picker;
 pub(crate) mod gif_folders;
 pub mod inbox;
 pub use guild_badge::GuildBadge;

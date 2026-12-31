@@ -14,6 +14,7 @@ mod clear_urls;
 mod compress_to_fit;
 pub mod do_not_track;
 pub mod fake_nitro;
+pub mod fake_profile_themes;
 pub mod fake_message;
 pub mod fix_images_quality;
 pub mod gif_cache;
@@ -170,6 +171,7 @@ pub fn builtin() -> Vec<Box<dyn Plugin>> {
         Box::new(BetterGifPicker),
         Box::new(ShowHiddenChannels),
         Box::new(FakeNitro),
+        Box::new(fake_profile_themes::FakeProfileThemes),
         Box::new(FakeMessage::new()),
         Box::new(SpotifyControls),
         Box::new(CompressToFit),
