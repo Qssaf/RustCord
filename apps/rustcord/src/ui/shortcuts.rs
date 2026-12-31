@@ -1664,9 +1664,10 @@ mod tests {
         assert_eq!(action(Key::ArrowLeft, alt, true), None);
         assert_eq!(action(Key::OpenBracket, cmd_mac, true), Some(Action::Back));
         assert_eq!(action(Key::OpenBracket, ctrl_win, false), None);
-        // ⌘W closes the window on macOS only.
-        assert_eq!(action(Key::W, cmd_mac, true), Some(Action::CloseWindow));
-        assert_eq!(action(Key::W, ctrl_win, false), None);
+        // ⌘W closes a tab, and with one tab the window, on macOS only (see
+        // `tab_fallback`).
+        assert_eq!(action(Key::W, cmd_mac, true).and_then(|a| tab_fallback(a, 1, true)), Some(Action::CloseWindow));
+        assert_eq!(action(Key::W, ctrl_win, false).and_then(|a| tab_fallback(a, 1, false)), None);
         // macOS's Ctrl text-editing keys and AltGr (Ctrl + Alt) never count.
         let ctrl_mac = Modifiers { ctrl: true, ..Default::default() };
         let altgr = Modifiers { command: true, ctrl: true, alt: true, ..Default::default() };

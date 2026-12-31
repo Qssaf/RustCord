@@ -252,15 +252,6 @@ impl RustCord {
         }
     }
 
-    /// Switch to a tab already on `channel`, if there is another one.
-    pub(crate) fn switch_to_tab_of(&mut self, channel: Id) -> bool {
-        if self.current_channel == Some(channel) {
-            return false;
-        }
-        let found = self.tabs.all().iter().find(|t| t.place().channel == Some(channel)).map(|t| t.id);
-        found.map(|id| self.switch_tab(id)).is_some()
-    }
-
     pub fn close_tab(&mut self, id: u64) {
         let front = id == self.tabs.active_id();
         if self.tabs.close(id) {
@@ -354,10 +345,6 @@ impl RustCord {
         self.show_place(target);
         self.tab_ui.seen = Some(self.place_here());
         self.tabs_changed();
-    }
-
-    pub fn can_go_back(&self) -> bool {
-        self.tabs.can_step(-1)
     }
 
     /// The channel open beside this tab's chat (split view), if it can show.

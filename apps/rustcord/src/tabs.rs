@@ -285,10 +285,6 @@ impl Tabs {
         self.opener = None;
     }
 
-    pub fn has_closed(&self) -> bool {
-        !self.closed.is_empty()
-    }
-
     /// The last closed tab, back where it was and in front. None when there's
     /// none, or no room.
     pub fn reopen(&mut self) -> Option<u64> {
